@@ -1,9 +1,138 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { resolveNodeSource } from "./paths.mjs";
 
 const SUPPORTED_URI_PREFIX_RE = /^(?:vless|hysteria2|hy2):\/\//i;
 const ANY_PROXY_URI_RE = /(?:vless|hysteria2|hy2|vmess|trojan|ss|ssr):\/\//i;
+
+const TOOLKIT_PREFIX_RE =
+  /^(?:\[(?:OFFLINE|NOT TESTED|OUT OF TOP)\]|\[(?:(?:[ABC]|noUDP)\s+)?(?:\d+(?:\.\d+)?(?:M|Mbps)|HTTPS)(?:\s*\|\s*[^\]]+|\s+[^\]]+)?\]|\[(?:[ABC]|noUDP)\s*\|\s*[^\]]+\])\s*/i;
+
+const PLACEHOLDER_HOST_RE =
+  /^(?:192\.0\.2\.\d+|198\.51\.100\.\d+|203\.0\.113\.\d+|example\.com|example\.org|example\.net|.*\.example\.(?:com|org|net))$/i;
+
+const PLACEHOLDER_CRED_RE =
+  /(?:REPLACE_ME|0{8}-0{4}-0{4}-0{4}-0{12}|1{8}-1{4}-1{4}-1{4}-1{12})/i;
+
+export function stripMetricPrefix(name = "") {
+  let s = String(name || "").trim();
+  while (TOOLKIT_PREFIX_RE.test(s)) {
+    s = s.replace(TOOLKIT_PREFIX_RE, "").trim();
+  }
+  return s;
+}
+
+export function isPlaceholderCandidate(c) {
+  if (!c || typeof c !== "object") return false;
+  const addr = String(c.addr || c.raw?.bean?.addr || "").trim();
+  if (PLACEHOLDER_HOST_RE.test(addr)) return true;
+  const b = c.raw?.bean || {};
+  const s = b.stream || {};
+  const creds = [b.pass, b.password, s.pbk, s.sid, b.obfsPassword].filter(Boolean).join(" ");
+  return PLACEHOLDER_CRED_RE.test(creds);
+}
+
+export function classifyUdpQuality(stat) {
+  const udp = stat?.udp;
+  const sent = typeof udp?.sent === "number" ? udp.sent : 0;
+  const rawLoss = typeof udp?.lossPct === "number" && Number.isFinite(udp.lossPct) ? udp.lossPct : null;
+  const rawJitter = typeof udp?.jitterMs === "number" && Number.isFinite(udp.jitterMs) ? udp.jitterMs : null;
+
+  let ok;
+  if (typeof udp?.ok === "number" && Number.isFinite(udp.ok)) {
+    ok = udp.ok;
+  } else if (sent > 0 && rawLoss != null) {
+    ok = Math.round(sent * (1 - rawLoss / 100));
+  } else if (rawJitter != null && (rawLoss == null || rawLoss < 100)) {
+    // Legacy fixture without explicit sent/ok counts
+    ok = 2;
+  } else {
+    ok = 0;
+  }
+
+  const lossPct = rawLoss != null ? rawLoss : sent > 0 ? +(((sent - ok) / sent) * 100).toFixed(1) : 100;
+
+  if ((sent > 0 && (ok === 0 || lossPct >= 100)) || (sent === 0 && rawJitter == null)) {
+    return {
+      grade: "noUDP",
+      reliable: false,
+      lossPct: 100,
+      jitterMs: null,
+      avgMs: null,
+      ok: 0,
+      sent,
+    };
+  }
+
+  // Fewer than 2 UDP responses or >= 50% packet loss cannot produce a reliable jitter metric or Grade A/B
+  if ((sent > 0 && ok <= 1) || lossPct >= 50) {
+    return {
+      grade: "C",
+      reliable: false,
+      lossPct,
+      jitterMs: null,
+      avgMs: typeof udp?.avgMs === "number" ? udp.avgMs : null,
+      ok,
+      sent,
+    };
+  }
+
+  const jitterMs = rawJitter;
+  const avgMs = typeof udp?.avgMs === "number" ? udp.avgMs : null;
+
+  if (lossPct === 0 && jitterMs !== null && jitterMs < 5) {
+    return { grade: "A", reliable: true, lossPct, jitterMs, avgMs, ok, sent };
+  }
+  if (lossPct <= 5 && jitterMs !== null && jitterMs < 15) {
+    return { grade: "B", reliable: true, lossPct, jitterMs, avgMs, ok, sent };
+  }
+  return { grade: "C", reliable: true, lossPct, jitterMs, avgMs, ok, sent };
+}
+
+export function formatNodeTag(stat, fallbackName = "") {
+  const baseName = stripMetricPrefix(fallbackName || stat?.name || "");
+  const dlStr = stat?.dlMbps != null ? `${stat.dlMbps}M` : "HTTPS";
+  const q = classifyUdpQuality(stat);
+
+  let prefix;
+  if (q.grade === "noUDP") {
+    const httpsPart = stat?.httpsAvgMs != null ? ` | HTTPS ${Math.round(stat.httpsAvgMs)}ms` : "";
+    prefix = `[noUDP ${dlStr}${httpsPart}]`;
+  } else if (!q.reliable || q.jitterMs === null) {
+    prefix = `[${q.grade} ${dlStr} | LOSS ${Math.round(q.lossPct)}%]`;
+  } else if (q.lossPct > 0) {
+    prefix = `[${q.grade} ${dlStr} | JIT ${q.jitterMs}ms L${Math.round(q.lossPct)}%]`;
+  } else {
+    prefix = `[${q.grade} ${dlStr} | JIT ${q.jitterMs}ms]`;
+  }
+
+  return `${prefix} ${baseName}`.trim();
+}
+
+export function buildCandidateSignature(raw) {
+  const type = raw?.type || raw?.bean?.type || "";
+  const b = raw?.bean || {};
+  const s = b.stream || {};
+  const material = [
+    type,
+    b.addr || "",
+    String(Number(b.port) || 0),
+    b.mport || "",
+    b.password || b.pass || "",
+    b.sni || s.sni || "",
+    s.net || "",
+    s.path || "",
+    s.host || "",
+    b.flow || "",
+    b.obfsType || "",
+    b.obfsPassword || "",
+    s.pbk || "",
+    s.sid || "",
+    String(Boolean(b.allowInsecure || s.insecure)),
+  ].join("|");
+  return crypto.createHash("sha256").update(material).digest("hex").slice(0, 24);
+}
 
 function safeDecodeURIComponent(val) {
   try {
@@ -134,6 +263,7 @@ export function parseVlessUri(uri, id = 1) {
     flow,
     hasObfs: false,
     mport: "",
+    configSig: buildCandidateSignature(raw),
     raw,
   };
 }
@@ -195,6 +325,7 @@ export function parseHysteria2Uri(uri, id = 1) {
     flow: "",
     hasObfs: Boolean(obfsPassword),
     mport,
+    configSig: buildCandidateSignature(raw),
     raw,
   };
 }
@@ -206,15 +337,29 @@ export function parseProxyUriList(text, { dedupeByEndpoint = true, includeNonTcp
   const candidates = [];
   let totalRead = 0;
   let skippedUnsupported = 0;
+  const skippedBreakdown = {
+    unsupportedProtocol: 0,
+    unsupportedTransport: 0,
+    invalidUri: 0,
+    duplicateEndpoint: 0,
+  };
+  const invalidLines = [];
   let nextId = 1;
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
+  for (let idx = 0; idx < lines.length; idx++) {
+    const lineNum = idx + 1;
+    const line = lines[idx].trim();
     if (!line || line.startsWith("#")) continue;
     totalRead++;
 
     if (!SUPPORTED_URI_PREFIX_RE.test(line)) {
       skippedUnsupported++;
+      if (ANY_PROXY_URI_RE.test(line)) {
+        skippedBreakdown.unsupportedProtocol++;
+      } else {
+        skippedBreakdown.invalidUri++;
+        invalidLines.push(lineNum);
+      }
       continue;
     }
 
@@ -227,30 +372,47 @@ export function parseProxyUriList(text, { dedupeByEndpoint = true, includeNonTcp
       }
     } catch {
       skippedUnsupported++;
+      skippedBreakdown.invalidUri++;
+      invalidLines.push(lineNum);
       continue;
     }
 
     if (!parsed) {
       skippedUnsupported++;
+      skippedBreakdown.invalidUri++;
+      invalidLines.push(lineNum);
       continue;
     }
 
     if (parsed.type === "vless" && !includeNonTcpVless && parsed.net !== "tcp") {
       skippedUnsupported++;
+      skippedBreakdown.unsupportedTransport++;
       continue;
     }
 
     const epKey = parsed.mport
       ? `${parsed.type}:${parsed.addr}:${parsed.port}:${parsed.mport}`
       : `${parsed.type}:${parsed.addr}:${parsed.port}`;
-    if (dedupeByEndpoint && seen.has(epKey)) continue;
+    if (dedupeByEndpoint && seen.has(epKey)) {
+      skippedBreakdown.duplicateEndpoint++;
+      continue;
+    }
     seen.add(epKey);
 
     nextId++;
     candidates.push(parsed);
   }
 
-  return { totalRead, skippedUnsupported, candidates };
+  const placeholderCount = candidates.filter(isPlaceholderCandidate).length;
+  return {
+    totalRead,
+    skippedUnsupported,
+    skippedBreakdown,
+    invalidLines,
+    placeholderCount,
+    allPlaceholders: candidates.length > 0 && placeholderCount === candidates.length,
+    candidates,
+  };
 }
 
 export function loadNodesFromUriFile(filePath, opts = {}) {
@@ -307,6 +469,12 @@ export function loadNodesFromNekoBox(nekoBoxDir, groupName = null, { dedupeByEnd
   const candidates = [];
   let totalRead = 0;
   let skippedUnsupported = 0;
+  const skippedBreakdown = {
+    unsupportedProtocol: 0,
+    unsupportedTransport: 0,
+    invalidUri: 0,
+    duplicateEndpoint: 0,
+  };
 
   for (const id of orderedProfileIds) {
     const pPath = path.join(profilesDir, `${id}.json`);
@@ -316,6 +484,7 @@ export function loadNodesFromNekoBox(nekoBoxDir, groupName = null, { dedupeByEnd
     const type = raw.type || raw.bean?.type;
     if (type !== "vless" && type !== "hysteria2") {
       skippedUnsupported++;
+      skippedBreakdown.unsupportedProtocol++;
       continue;
     }
 
@@ -326,6 +495,7 @@ export function loadNodesFromNekoBox(nekoBoxDir, groupName = null, { dedupeByEnd
     const net = type === "vless" ? (b.stream?.net || "tcp").toLowerCase() : "udp";
     if (type === "vless" && !includeNonTcpVless && net !== "tcp") {
       skippedUnsupported++;
+      skippedBreakdown.unsupportedTransport++;
       continue;
     }
 
@@ -333,7 +503,10 @@ export function loadNodesFromNekoBox(nekoBoxDir, groupName = null, { dedupeByEnd
     const epKey = mport
       ? `${type}:${b.addr}:${b.port}:${mport}`
       : `${type}:${b.addr}:${b.port}`;
-    if (dedupeByEndpoint && seenEndpoints.has(epKey)) continue;
+    if (dedupeByEndpoint && seenEndpoints.has(epKey)) {
+      skippedBreakdown.duplicateEndpoint++;
+      continue;
+    }
     seenEndpoints.add(epKey);
 
     candidates.push({
@@ -346,16 +519,22 @@ export function loadNodesFromNekoBox(nekoBoxDir, groupName = null, { dedupeByEnd
       flow: b.flow || "",
       hasObfs: Boolean(b.obfsPassword),
       mport,
+      configSig: buildCandidateSignature(raw),
       raw,
     });
   }
 
+  const placeholderCount = candidates.filter(isPlaceholderCandidate).length;
   return {
     sourceKind: "nekobox",
     sourceLabel: groupName || "all-groups",
     groupName: groupName || null,
     totalRead,
     skippedUnsupported,
+    skippedBreakdown,
+    invalidLines: [],
+    placeholderCount,
+    allPlaceholders: candidates.length > 0 && placeholderCount === candidates.length,
     candidates,
   };
 }
@@ -394,9 +573,13 @@ export function loadCandidatesFromSource({
       : loadNodesFromNekoBox(source.configDir, source.groupName, { dedupeByEndpoint, includeNonTcpVless });
 
   const filtered = filterCandidates(loaded.candidates, nodeFilter);
+  const filteredPlaceholders = filtered.filter(isPlaceholderCandidate).length;
   return {
     ...loaded,
     totalBeforeFilter: loaded.candidates.length,
+    excludedByFilter: loaded.candidates.length - filtered.length,
+    placeholderCount: filteredPlaceholders,
+    allPlaceholders: filtered.length > 0 && filteredPlaceholders === filtered.length,
     candidates: filtered,
   };
 }
@@ -542,5 +725,6 @@ export function sanitizeCandidate(c) {
     flow: c.flow,
     hasObfs: c.hasObfs,
     ...(c.mport ? { mport: c.mport } : {}),
+    ...(c.configSig ? { configSig: c.configSig } : {}),
   };
 }

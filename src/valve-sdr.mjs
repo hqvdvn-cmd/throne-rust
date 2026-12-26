@@ -128,6 +128,7 @@ export async function updateValveSdrRules({
   if (sbExe) {
     execFileSync(sbExe, ["rule-set", "compile", "--output", srsPath, jsonPath], {
       stdio: "pipe",
+      windowsHide: true,
     });
     compiledSrs = fs.existsSync(srsPath);
   }

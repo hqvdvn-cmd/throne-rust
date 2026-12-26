@@ -6,12 +6,32 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
-import { loadCandidatesFromSource, sanitizeCandidate, toSingBoxOutbound } from "./node-parser.mjs";
+import {
+  classifyUdpQuality,
+  loadCandidatesFromSource,
+  sanitizeCandidate,
+  toSingBoxOutbound,
+} from "./node-parser.mjs";
 import { detectPhysicalInterface, ensureDir, findSingBoxExe, resolveOutDir } from "./paths.mjs";
 import { loadRoutingConfig } from "./routing-config.mjs";
 
+export { classifyUdpQuality };
+
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+function allocateFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
 }
 
 function readExact(socket, n, timeoutMs) {
@@ -53,7 +73,7 @@ function readExact(socket, n, timeoutMs) {
   });
 }
 
-async function socks5Handshake(port, cmd, targetHost, targetPort, timeoutMs = 4000) {
+async function socks5Handshake(port, cmd, targetHost, targetPort, timeoutMs = 4000, auth = null) {
   const socket = await new Promise((resolve, reject) => {
     const s = net.createConnection({ host: "127.0.0.1", port }, () => resolve(s));
     const t = setTimeout(() => { s.destroy(); reject(new Error("connect timeout")); }, timeoutMs);
@@ -62,10 +82,25 @@ async function socks5Handshake(port, cmd, targetHost, targetPort, timeoutMs = 40
   });
 
   try {
-    socket.write(Buffer.from([0x05, 0x01, 0x00]));
-    const greet = await readExact(socket, 2, timeoutMs);
-    if (greet[0] !== 0x05 || greet[1] !== 0x00) {
-      throw new Error(`socks5 auth rejected: ${greet.toString("hex")}`);
+    if (auth?.username) {
+      socket.write(Buffer.from([0x05, 0x01, 0x02]));
+      const greet = await readExact(socket, 2, timeoutMs);
+      if (greet[0] !== 0x05 || greet[1] !== 0x02) {
+        throw new Error(`socks5 userpass rejected: ${greet.toString("hex")}`);
+      }
+      const uBuf = Buffer.from(auth.username, "utf8");
+      const pBuf = Buffer.from(auth.password || "", "utf8");
+      socket.write(Buffer.concat([Buffer.from([0x01, uBuf.length]), uBuf, Buffer.from([pBuf.length]), pBuf]));
+      const authRep = await readExact(socket, 2, timeoutMs);
+      if (authRep[1] !== 0x00) {
+        throw new Error(`socks5 auth failed: ${authRep.toString("hex")}`);
+      }
+    } else {
+      socket.write(Buffer.from([0x05, 0x01, 0x00]));
+      const greet = await readExact(socket, 2, timeoutMs);
+      if (greet[0] !== 0x05 || greet[1] !== 0x00) {
+        throw new Error(`socks5 auth rejected: ${greet.toString("hex")}`);
+      }
     }
 
     let addrBuf;
@@ -102,9 +137,14 @@ async function socks5Handshake(port, cmd, targetHost, targetPort, timeoutMs = 40
   }
 }
 
-async function httpsGetOverSocks(socksPort, host, reqPath, { timeoutMs = 4500, readBodyBytes = false } = {}) {
+async function httpsGetOverSocks(
+  socksPort,
+  host,
+  reqPath,
+  { timeoutMs = 4500, readBodyBytes = false, captureText = false, auth = null } = {},
+) {
   const t0 = performance.now();
-  const { socket } = await socks5Handshake(socksPort, 0x01, host, 443, timeoutMs);
+  const { socket } = await socks5Handshake(socksPort, 0x01, host, 443, timeoutMs, auth);
   return new Promise((resolve, reject) => {
     let settled = false;
     const done = (err, val) => {
@@ -125,7 +165,7 @@ async function httpsGetOverSocks(socksPort, host, reqPath, { timeoutMs = 4500, r
       },
       () => {
         tlsSock.write(
-          `GET ${reqPath} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: throne-sdr-toolkit/0.1\r\nConnection: close\r\n\r\n`,
+          `GET ${reqPath} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: throne-sdr-toolkit/0.2\r\nConnection: close\r\n\r\n`,
         );
       },
     );
@@ -133,6 +173,8 @@ async function httpsGetOverSocks(socksPort, host, reqPath, { timeoutMs = 4500, r
     let totalBytes = 0;
     let headersDone = false;
     let headBuf = Buffer.alloc(0);
+    const bodyChunks = captureText ? [] : null;
+
     tlsSock.on("data", (chunk) => {
       if (ttfbMs === null) ttfbMs = performance.now() - t0;
       if (!headersDone) {
@@ -140,22 +182,37 @@ async function httpsGetOverSocks(socksPort, host, reqPath, { timeoutMs = 4500, r
         const idx = headBuf.indexOf("\r\n\r\n");
         if (idx !== -1) {
           headersDone = true;
-          totalBytes += headBuf.length - (idx + 4);
+          const tail = headBuf.subarray(idx + 4);
+          totalBytes += tail.length;
+          if (bodyChunks && tail.length > 0) bodyChunks.push(tail);
         }
       } else {
         totalBytes += chunk.length;
+        if (bodyChunks) bodyChunks.push(chunk);
       }
-      if (!readBodyBytes && headersDone) {
-        done(null, { ttfbMs, totalMs: performance.now() - t0, bytes: totalBytes });
+      if (!readBodyBytes && !captureText && headersDone) {
+        done(null, { ttfbMs, totalMs: performance.now() - t0, bytes: totalBytes, bodyText: "" });
       }
     });
     tlsSock.on("end", () => {
       if (!headersDone) return done(new Error("incomplete http response"));
-      done(null, { ttfbMs: ttfbMs ?? performance.now() - t0, totalMs: performance.now() - t0, bytes: totalBytes });
+      const bodyText = bodyChunks ? Buffer.concat(bodyChunks).toString("utf8") : "";
+      done(null, {
+        ttfbMs: ttfbMs ?? performance.now() - t0,
+        totalMs: performance.now() - t0,
+        bytes: totalBytes,
+        bodyText,
+      });
     });
     tlsSock.on("error", (e) => done(e));
     socket.on("error", (e) => done(e));
   });
+}
+
+export function parseCloudflareTrace(bodyText = "") {
+  const loc = (String(bodyText).match(/^loc=([A-Z]{2})$/m) || [])[1] || "";
+  const colo = (String(bodyText).match(/^colo=([A-Z]{3})$/m) || [])[1] || "";
+  return { exitCountry: loc, colo };
 }
 
 function buildStunBindingPacket(txId, targetSize = 1200) {
@@ -199,11 +256,11 @@ function unwrapSocks5UdpHeaderLength(msg) {
 
 async function udpStunTestOverSocks(
   socksPort,
-  { stunHost = "stun.l.google.com", stunPort = 19302, count = 16, intervalMs = 55, packetSize = 1200 } = {},
+  { stunHost = "stun.l.google.com", stunPort = 19302, count = 16, intervalMs = 55, packetSize = 1200, auth = null } = {},
 ) {
   let ctrl;
   try {
-    ctrl = await socks5Handshake(socksPort, 0x03, "0.0.0.0", 0, 3500);
+    ctrl = await socks5Handshake(socksPort, 0x03, "0.0.0.0", 0, 3500, auth);
   } catch (err) {
     return { ok: 0, sent: count, lossPct: 100, avgMs: null, p95Ms: null, jitterMs: null, error: err.message };
   }
@@ -246,23 +303,46 @@ async function udpStunTestOverSocks(
     try { ctrl.socket.destroy(); } catch {}
   }
 
-  const ok = rtts.length;
-  const lossPct = +(((count - ok) / count) * 100).toFixed(1);
-  if (ok === 0) {
-    return { ok: 0, sent: count, lossPct: 100, avgMs: null, p95Ms: null, jitterMs: null };
+  return computeUdpStats(rtts, count);
+}
+
+export function computeUdpStats(rtts, count) {
+  const sent = Number(count) || 0;
+  const ok = Array.isArray(rtts) ? rtts.length : 0;
+  if (sent <= 0 || ok === 0) {
+    return { ok: 0, sent, lossPct: 100, avgMs: null, p95Ms: null, jitterMs: null };
   }
 
+  const lossPct = +(((sent - ok) / sent) * 100).toFixed(1);
   const sorted = [...rtts].sort((a, b) => a - b);
   const avgMs = +(rtts.reduce((a, b) => a + b, 0) / ok).toFixed(1);
   const p95Ms = +sorted[Math.min(ok - 1, Math.floor(ok * 0.95))].toFixed(1);
   let diffSum = 0;
   for (let i = 1; i < rtts.length; i++) diffSum += Math.abs(rtts[i] - rtts[i - 1]);
-  const jitterMs = rtts.length > 1 ? +(diffSum / (rtts.length - 1)).toFixed(2) : 0;
+  // Require at least 2 responses to compute inter-packet jitter; 1 response must never look like 0ms jitter
+  const jitterMs = rtts.length >= 2 ? +(diffSum / (rtts.length - 1)).toFixed(2) : null;
 
-  return { ok, sent: count, lossPct, avgMs, p95Ms, jitterMs };
+  return { ok, sent, lossPct, avgMs, p95Ms, jitterMs };
 }
 
-async function waitPortOpen(port, timeoutMs = 6000) {
+export function summarizeProbeFailures(results) {
+  const counts = new Map();
+  for (const r of results || []) {
+    if (!r?.error) continue;
+    const msg = String(r.error).toLowerCase();
+    let bucket = "other";
+    if (/timeout/.test(msg)) bucket = "timeout";
+    else if (/socks5 reply error code (\d+)/.test(msg)) {
+      const m = msg.match(/socks5 reply error code (\d+)/);
+      bucket = `socks reply ${m[1]}`;
+    } else if (/tls|cert|handshake|ssl/.test(msg)) bucket = "tls";
+    else if (/eof|reset|closed|incomplete/.test(msg)) bucket = "eof/reset";
+    counts.set(bucket, (counts.get(bucket) || 0) + 1);
+  }
+  return Object.fromEntries([...counts.entries()].sort((a, b) => b[1] - a[1]));
+}
+
+async function waitPortOpen(port, timeoutMs = 8000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
@@ -282,9 +362,16 @@ export function scoreNode(result) {
   if (!result.httpsOk || result.httpsOk < 2) return -1;
   const dl = result.dlMbps ?? 0;
   const ttfb = result.httpsAvgMs ?? 9999;
-  const udpLoss = result.udp?.lossPct ?? 100;
-  const udpJitter = result.udp?.jitterMs ?? 500;
-  const udpP95 = result.udp?.p95Ms ?? 500;
+  const hasUdp = Boolean(result.udp && (result.udp.sent === undefined || result.udp.sent > 0));
+  const udpInsufficient =
+    hasUdp &&
+    typeof result.udp.sent === "number" &&
+    result.udp.sent > 0 &&
+    typeof result.udp.ok === "number" &&
+    result.udp.ok <= 1;
+  const udpLoss = hasUdp ? (result.udp.lossPct ?? 100) : 25;
+  const udpJitter = hasUdp ? (udpInsufficient ? 500 : (result.udp.jitterMs ?? 500)) : 80;
+  const udpP95 = hasUdp ? (udpInsufficient ? 500 : (result.udp.p95Ms ?? 500)) : ttfb;
 
   const generalScore =
     Math.min(dl, 120) * 1.4 -
@@ -293,7 +380,7 @@ export function scoreNode(result) {
     Math.min(udpJitter, 200) * 0.8;
 
   const discordScore =
-    (udpLoss === 0 ? 100 : -udpLoss * 6) -
+    (udpLoss === 0 && !udpInsufficient ? 100 : -udpLoss * 6) -
     Math.min(udpJitter, 200) * 3.0 -
     Math.min(udpP95, 400) * 0.6 +
     Math.min(dl, 100) * 0.6;
@@ -319,14 +406,26 @@ export async function runBenchmark({
   configPath,
   outDir,
   singBoxExe,
+  interfaceName,
   directDns,
   includeRegex,
   excludeRegex,
   topLimit = 5,
-  dlBytes = 5_000_000,
-  basePort = 29800,
+  mode = "full",
+  dlBytes,
+  concurrency,
+  probeTimeoutMs,
   onProgress = () => {},
+  onStageProgress = null,
 } = {}) {
+  const isHourly = mode === "hourly";
+  const effectiveDlBytes = dlBytes ?? (isHourly ? 2_000_000 : 5_000_000);
+  const effectiveConcurrency = concurrency ?? (isHourly ? 24 : 16);
+  const effectiveProbeTimeout = probeTimeoutMs ?? (isHourly ? 3000 : 4000);
+  const targetProbes = isHourly ? 2 : 4;
+  const udpCount = isHourly ? 10 : 16;
+  const minAliveMbps = isHourly ? 1 : 5;
+
   const resolvedOut = resolveOutDir(outDir);
   ensureDir(resolvedOut);
 
@@ -343,8 +442,12 @@ export async function runBenchmark({
     );
   }
 
-  const phys = detectPhysicalInterface();
-  if (!phys) throw new Error("Could not detect physical IPv4 Ethernet/Wi-Fi interface.");
+  const phys = detectPhysicalInterface({ interfaceName });
+  if (!phys) {
+    throw new Error(
+      "Could not detect physical IPv4 Ethernet/Wi-Fi interface. Pass --interface <name> (or set THRONE_SDR_INTERFACE) to select one explicitly.",
+    );
+  }
 
   const loaded = loadCandidatesFromSource({
     input,
@@ -355,34 +458,47 @@ export async function runBenchmark({
   });
   const candidates = loaded.candidates;
   if (candidates.length === 0) {
-    throw new Error("No supported VLESS (TCP) or Hysteria2 candidates matched after filtering.");
+    const sb = loaded.skippedBreakdown || {};
+    throw new Error(
+      `No supported VLESS (TCP) or Hysteria2 candidates matched after filtering (read=${loaded.totalRead}, skipped=${loaded.skippedUnsupported}: unsupportedProtocol=${sb.unsupportedProtocol ?? 0}, ws/grpc=${sb.unsupportedTransport ?? 0}, invalid=${sb.invalidUri ?? 0}, duplicates=${sb.duplicateEndpoint ?? 0}, filteredOut=${loaded.excludedByFilter ?? 0}).`,
+    );
+  }
+  if (loaded.allPlaceholders) {
+    throw new Error(
+      `Node source "${loaded.sourceLabel}" contains only example/placeholder entries (REPLACE_ME / RFC 5737 TEST-NET). Replace them with your own proxy URIs first.`,
+    );
   }
 
-  const inbounds = [];
-  const outbounds = [{ type: "direct", tag: "direct" }];
-  const rules = [];
+  const socksPort = await allocateFreePort();
+  const authPass = crypto.randomBytes(8).toString("hex");
+  const directUser = "u-direct";
+
+  const users = [{ username: directUser, password: authPass }];
+  const outbounds = [
+    {
+      type: "direct",
+      tag: "direct",
+      bind_interface: phys.interfaceName,
+      inet4_bind_address: phys.ipv4,
+    },
+  ];
+  const rules = [{ auth_user: [directUser], outbound: "direct" }];
   const activeCandidates = [];
 
-  candidates.forEach((c, idx) => {
-    const listenPort = basePort + idx;
-    const inTag = `in-${c.id}`;
+  for (const c of candidates) {
     const outTag = `out-${c.id}`;
     const ob = toSingBoxOutbound(c.raw, outTag);
-    if (!ob) return;
+    if (!ob) continue;
     ob.bind_interface = phys.interfaceName;
     ob.inet4_bind_address = phys.ipv4;
 
-    inbounds.push({
-      type: "socks",
-      tag: inTag,
-      listen: "127.0.0.1",
-      listen_port: listenPort,
-    });
+    const user = `n-${c.id}`;
+    users.push({ username: user, password: authPass });
     outbounds.push(ob);
-    rules.push({ inbound: [inTag], outbound: outTag });
-    c._listenPort = listenPort;
+    rules.push({ auth_user: [user], outbound: outTag });
+    c._auth = { username: user, password: authPass };
     activeCandidates.push(c);
-  });
+  }
 
   if (activeCandidates.length === 0) {
     throw new Error("Could not build any valid sing-box outbounds from candidates.");
@@ -393,7 +509,15 @@ export async function runBenchmark({
     dns: {
       servers: [buildBenchmarkDnsServer(routingConfig, phys)],
     },
-    inbounds,
+    inbounds: [
+      {
+        type: "socks",
+        tag: "socks-in",
+        listen: "127.0.0.1",
+        listen_port: socksPort,
+        users,
+      },
+    ],
     outbounds,
     route: {
       rules,
@@ -415,116 +539,292 @@ export async function runBenchmark({
     stderrBuf += d.toString("utf8").slice(-2000);
   });
 
-  const results = [];
+  const startedAt = Date.now();
+  const stage1 = new Map();
+  const stage2Udp = new Map();
+  const stage2Dl = new Map();
+  let bypassCheck = { ok: false, ms: null, exitCountry: "", colo: "" };
+
   try {
-    const ready = await waitPortOpen(activeCandidates[0]._listenPort, 8000);
+    const ready = await waitPortOpen(socksPort, 10000);
     if (!ready) {
       throw new Error(`Isolated sing-box failed to start: ${stderrBuf}`);
     }
 
+    try {
+      const dir = await httpsGetOverSocks(socksPort, "one.one.one.one", "/cdn-cgi/trace", {
+        timeoutMs: 4500,
+        captureText: true,
+        auth: { username: directUser, password: authPass },
+      });
+      const parsed = parseCloudflareTrace(dir.bodyText);
+      bypassCheck = {
+        ok: true,
+        ms: Math.round(dir.ttfbMs),
+        exitCountry: parsed.exitCountry,
+        colo: parsed.colo,
+      };
+    } catch (err) {
+      bypassCheck = { ok: false, ms: null, exitCountry: "", colo: "", error: err.message };
+    }
+
+    const bypassLabel = bypassCheck.ok
+      ? `OK loc=${bypassCheck.exitCountry || "?"}`
+      : `WARN (${bypassCheck.error || "direct trace failed"}; check --interface or active firewall)`;
+    const sb = loaded.skippedBreakdown || {};
     onProgress(
-      `Isolated sing-box ready on ${phys.interfaceName} (${phys.ipv4}), DNS=${routingConfig.directDnsServer}, probing ${activeCandidates.length} nodes...`,
+      `Isolated sing-box ready on ${phys.interfaceName} (${phys.ipv4}, bypass=${bypassLabel}), DNS=${routingConfig.directDnsServer}, source: read=${loaded.totalRead} skipped=${loaded.skippedUnsupported} (ws/grpc=${sb.unsupportedTransport ?? 0}) tested=${activeCandidates.length} (mode=${mode}, workers=${effectiveConcurrency})`,
     );
 
+    // Stage 1: concurrent HTTPS liveness, TTFB, and Cloudflare trace exit country
     const queue = [...activeCandidates];
-    const stage1 = new Map();
-
-    async function worker() {
+    let probeDone = 0;
+    let probeReachable = 0;
+    async function probeWorker() {
       while (queue.length > 0) {
         const c = queue.shift();
         const ttfbs = [];
-        for (let i = 0; i < 4; i++) {
+        let exitCountry = "";
+        let colo = "";
+        let lastErr = "";
+
+        for (let attempt = 0; attempt < targetProbes; attempt++) {
           try {
-            const r = await httpsGetOverSocks(c._listenPort, "one.one.one.one", "/cdn-cgi/trace", { timeoutMs: 4000 });
+            const r = await httpsGetOverSocks(socksPort, "one.one.one.one", "/cdn-cgi/trace", {
+              timeoutMs: effectiveProbeTimeout,
+              captureText: attempt === 0,
+              auth: c._auth,
+            });
             ttfbs.push(r.ttfbMs);
-          } catch {}
-          await sleep(80);
+            if (attempt === 0 && r.bodyText) {
+              const parsed = parseCloudflareTrace(r.bodyText);
+              exitCountry = parsed.exitCountry;
+              colo = parsed.colo;
+            }
+          } catch (err) {
+            lastErr = err.message || "err";
+            if (attempt === 0 && /timeout/i.test(lastErr)) break;
+            if (attempt === 0 && ttfbs.length === 0) {
+              try {
+                const r2 = await httpsGetOverSocks(socksPort, "one.one.one.one", "/cdn-cgi/trace", {
+                  timeoutMs: Math.min(2200, effectiveProbeTimeout),
+                  captureText: true,
+                  auth: c._auth,
+                });
+                ttfbs.push(r2.ttfbMs);
+                const parsed = parseCloudflareTrace(r2.bodyText);
+                exitCountry = parsed.exitCountry;
+                colo = parsed.colo;
+                continue;
+              } catch {
+                break;
+              }
+            }
+          }
+          if (attempt + 1 < targetProbes) await sleep(isHourly ? 40 : 80);
         }
-        let udp = { ok: 0, sent: 16, lossPct: 100, avgMs: null, p95Ms: null, jitterMs: null };
-        if (ttfbs.length >= 2) {
-          udp = await udpStunTestOverSocks(c._listenPort, { count: 16, intervalMs: 55, packetSize: 1200 });
-        }
+
         const httpsAvgMs = ttfbs.length
           ? +(ttfbs.reduce((a, b) => a + b, 0) / ttfbs.length).toFixed(1)
           : null;
         const httpsMaxMs = ttfbs.length ? +Math.max(...ttfbs).toFixed(1) : null;
-        stage1.set(c.id, { httpsOk: ttfbs.length, httpsAvgMs, httpsMaxMs, udp });
-        onProgress(
-          `[probe] #${c.id} (${c.type}) ${c.name} -> HTTPS ${ttfbs.length}/4 avg=${httpsAvgMs ?? "FAIL"}ms | UDP1200 loss=${udp.lossPct}% p95=${udp.p95Ms ?? "-"}ms jit=${udp.jitterMs ?? "-"}ms`,
-        );
+        stage1.set(c.id, {
+          httpsOk: ttfbs.length,
+          httpsAttempts: targetProbes,
+          httpsAvgMs,
+          httpsMaxMs,
+          exitCountry,
+          colo,
+          error: ttfbs.length === 0 ? lastErr : "",
+        });
+        probeDone += 1;
+        if (ttfbs.length >= 2) probeReachable += 1;
+        if (onStageProgress) {
+          onStageProgress({
+            stage: "probe",
+            done: probeDone,
+            total: activeCandidates.length,
+            reachable: probeReachable,
+            line: `[probe ${probeDone}/${activeCandidates.length}] #${c.id} (${c.type}) ${c.name} -> HTTPS ${ttfbs.length}/${targetProbes} avg=${httpsAvgMs != null ? `${httpsAvgMs}ms` : "FAIL"}${exitCountry ? ` loc=${exitCountry}` : ""}`,
+          });
+        } else {
+          onProgress(
+            `[probe ${probeDone}/${activeCandidates.length}] #${c.id} (${c.type}) ${c.name} -> HTTPS ${ttfbs.length}/${targetProbes} avg=${httpsAvgMs != null ? `${httpsAvgMs}ms` : "FAIL"}${exitCountry ? ` loc=${exitCountry}` : ""}`,
+          );
+        }
       }
     }
 
-    await Promise.all(Array.from({ length: 4 }, () => worker()));
+    await Promise.all(Array.from({ length: Math.min(effectiveConcurrency, activeCandidates.length) }, () => probeWorker()));
 
-    const alive = activeCandidates.filter((c) => (stage1.get(c.id)?.httpsOk ?? 0) >= 2);
-    onProgress(`Running sequential ${(dlBytes / 1e6).toFixed(0)}MB download test on ${alive.length} reachable nodes...`);
+    const reachable = activeCandidates
+      .filter((c) => (stage1.get(c.id)?.httpsOk ?? 0) >= 2)
+      .sort((a, b) => (stage1.get(a.id)?.httpsAvgMs ?? 9999) - (stage1.get(b.id)?.httpsAvgMs ?? 9999));
 
-    for (const c of activeCandidates) {
-      const s1 = stage1.get(c.id);
-      let dlMbps = null;
+    const failureSummary = summarizeProbeFailures([...stage1.values()]);
+    const failSummaryStr = Object.entries(failureSummary)
+      .map(([k, v]) => `${k}: ${v}`)
+      .join(" · ");
+    onProgress(
+      `Stage 1 complete: ${reachable.length}/${activeCandidates.length} reachable via HTTPS${failSummaryStr ? ` (failed: ${failSummaryStr})` : ""}. Running UDP STUN (${udpCount}x 1200B) and sequential ${(effectiveDlBytes / 1e6).toFixed(0)}MB download...`,
+    );
+
+    // Stage 2a: concurrent UDP STUN probes on reachable nodes
+    const udpQueue = [...reachable];
+    let udpDone = 0;
+    let udpEligible = 0;
+    async function udpWorker() {
+      while (udpQueue.length > 0) {
+        const c = udpQueue.shift();
+        const udp = await udpStunTestOverSocks(socksPort, {
+          count: udpCount,
+          intervalMs: 55,
+          packetSize: 1200,
+          auth: c._auth,
+        });
+        stage2Udp.set(c.id, udp);
+        udpDone += 1;
+        if (udp.ok >= 2 && udp.lossPct <= 10) udpEligible += 1;
+        if (onStageProgress) {
+          onStageProgress({
+            stage: "udp",
+            done: udpDone,
+            total: reachable.length,
+            eligible: udpEligible,
+            line: `[udp ${udpDone}/${reachable.length}] #${c.id} ${c.name} -> ok=${udp.ok}/${udp.sent} loss=${udp.lossPct}% jit=${udp.jitterMs ?? "—"}ms`,
+          });
+        }
+      }
+    }
+    if (reachable.length > 0) {
+      await Promise.all(Array.from({ length: Math.min(8, reachable.length) }, () => udpWorker()));
+    }
+
+    // Stage 2b: sequential DL speed test on reachable nodes to avoid bandwidth contention
+    const dlStartedAt = Date.now();
+    let dlDone = 0;
+    for (const c of reachable) {
+      let dlMbps = 0;
       let dlSec = null;
-      if (s1.httpsOk >= 2) {
-        try {
-          const dl = await httpsGetOverSocks(c._listenPort, "speed.cloudflare.com", `/__down?bytes=${dlBytes}`, {
+      try {
+        const dl = await httpsGetOverSocks(
+          socksPort,
+          "speed.cloudflare.com",
+          `/__down?bytes=${effectiveDlBytes}`,
+          {
             timeoutMs: 9000,
             readBodyBytes: true,
-          });
-          dlSec = +(dl.totalMs / 1000).toFixed(2);
-          dlMbps = +(((dl.bytes * 8) / (dl.totalMs / 1000)) / 1e6).toFixed(1);
-        } catch {
-          dlMbps = 0;
-        }
-        onProgress(`[speed] #${c.id} (${c.type}) ${c.name} -> ${dlMbps} Mbps (${dlSec ?? "err"}s)`);
+            auth: c._auth,
+          },
+        );
+        dlSec = +(dl.totalMs / 1000).toFixed(2);
+        dlMbps = +(((dl.bytes * 8) / (dl.totalMs / 1000)) / 1e6).toFixed(1);
+      } catch {
+        dlMbps = 0;
       }
+      stage2Dl.set(c.id, { dlMbps, dlSec });
+      dlDone += 1;
+      const udp = stage2Udp.get(c.id);
+      const elapsedDlSec = (Date.now() - dlStartedAt) / 1000;
+      const etaSec = dlDone > 0 && dlDone < reachable.length
+        ? Math.round((elapsedDlSec / dlDone) * (reachable.length - dlDone))
+        : 0;
+      const speedLine = `[speed ${dlDone}/${reachable.length}] #${c.id} (${c.type}) ${c.name} -> ${dlMbps} Mbps (${dlSec != null ? `${dlSec}s` : "err"}) | UDP1200 loss=${udp?.lossPct ?? 100}% jit=${udp?.jitterMs != null ? `${udp.jitterMs}ms` : "—"}`;
+      if (onStageProgress) {
+        onStageProgress({
+          stage: "speed",
+          done: dlDone,
+          total: reachable.length,
+          etaSec,
+          line: speedLine,
+        });
+      } else {
+        onProgress(speedLine);
+      }
+    }
+
+    const results = [];
+    for (const c of activeCandidates) {
+      const s1 = stage1.get(c.id);
+      const udp = stage2Udp.get(c.id) || { ok: 0, sent: 0, lossPct: 100, avgMs: null, p95Ms: null, jitterMs: null };
+      const dl = stage2Dl.get(c.id);
+      const dlMbps = dl ? dl.dlMbps : null;
+      const dlSec = dl ? dl.dlSec : null;
+      const alive = (s1?.httpsOk ?? 0) >= 2 && (dlMbps ?? 0) >= minAliveMbps;
+      const udpQuality = classifyUdpQuality({ udp });
 
       const entry = {
         ...sanitizeCandidate(c),
+        alive,
         httpsOk: s1.httpsOk,
         httpsAvgMs: s1.httpsAvgMs,
         httpsMaxMs: s1.httpsMaxMs,
-        udp: s1.udp,
+        exitCountry: s1.exitCountry || "",
+        colo: s1.colo || "",
+        udp,
+        udpGrade: udpQuality.grade,
         dlMbps,
         dlSec,
-        alive: s1.httpsOk >= 2 && (dlMbps ?? 0) > 5,
+        ...(s1.error ? { error: s1.error } : {}),
       };
-      const scores = scoreNode(entry);
+      const scores = alive ? scoreNode(entry) : -1;
       entry.generalScore = typeof scores === "object" ? scores.generalScore : -1;
       entry.discordScore = typeof scores === "object" ? scores.discordScore : -1;
       results.push(entry);
     }
+
+    const durationSec = +((Date.now() - startedAt) / 1000).toFixed(1);
+    const aliveNodes = [...results]
+      .filter((r) => r.alive)
+      .sort((a, b) => b.generalScore - a.generalScore);
+
+    const fastPool = aliveNodes.filter((r) => (r.dlMbps ?? 0) > 5);
+    const primaryPool = fastPool.length > 0 ? fastPool : aliveNodes;
+
+    const rankedGeneral = [...primaryPool].sort((a, b) => b.generalScore - a.generalScore);
+    const rankedDiscord = [...primaryPool]
+      .filter((r) => (r.udp?.sent ?? 0) > 0 && (r.udp?.ok ?? 0) >= 2 && (r.udp?.lossPct ?? 100) <= 10)
+      .sort((a, b) => b.discordScore - a.discordScore);
+
+    const discordFallback = rankedDiscord.length === 0 && rankedGeneral.length > 0;
+    const discordFallbackReason = discordFallback
+      ? "No alive node passed the UDP STUN filter (ok >= 2, loss <= 10%); fell back to general pool."
+      : null;
+
+    const report = {
+      benchmarkedAtUtc: new Date().toISOString(),
+      mode,
+      durationSec,
+      physicalInterface: phys,
+      bypassCheck,
+      directDns: routingConfig.directDnsServer,
+      source: {
+        kind: loaded.sourceKind,
+        label: loaded.sourceLabel,
+      },
+      totalRead: loaded.totalRead,
+      skippedUnsupported: loaded.skippedUnsupported,
+      skippedBreakdown: loaded.skippedBreakdown,
+      candidatesTested: activeCandidates.length,
+      testedCount: activeCandidates.length,
+      aliveCount: aliveNodes.length,
+      deadCount: activeCandidates.length - aliveNodes.length,
+      failureSummary,
+      discordFallback,
+      ...(discordFallbackReason ? { discordFallbackReason } : {}),
+      topDiscordNodes: (rankedDiscord.length > 0 ? rankedDiscord : rankedGeneral).slice(0, topLimit),
+      topGeneralVlessNodes: rankedGeneral.filter((r) => r.type === "vless").slice(0, topLimit),
+      topGeneralAllNodes: rankedGeneral.slice(0, topLimit),
+      aliveNodes,
+      allResults: [...results].sort((a, b) => b.generalScore - a.generalScore),
+    };
+
+    const outPath = path.join(resolvedOut, "benchmark-latest.json");
+    fs.writeFileSync(outPath, JSON.stringify(report, null, 2) + "\n", "utf8");
+    return report;
   } finally {
     try { child.kill(); } catch {}
     await sleep(200);
     try { fs.unlinkSync(tmpCfgPath); } catch {}
   }
-
-  const rankedGeneral = [...results]
-    .filter((r) => r.httpsOk >= 2 && (r.dlMbps ?? 0) > 5)
-    .sort((a, b) => b.generalScore - a.generalScore);
-
-  const rankedDiscord = [...results]
-    .filter((r) => r.httpsOk >= 2 && r.udp.lossPct <= 10 && (r.dlMbps ?? 0) > 5)
-    .sort((a, b) => b.discordScore - a.discordScore);
-
-  const report = {
-    benchmarkedAtUtc: new Date().toISOString(),
-    physicalInterface: phys,
-    directDns: routingConfig.directDnsServer,
-    source: {
-      kind: loaded.sourceKind,
-      label: loaded.sourceLabel,
-    },
-    totalRead: loaded.totalRead,
-    candidatesTested: activeCandidates.length,
-    aliveCount: rankedGeneral.length,
-    topDiscordNodes: rankedDiscord.slice(0, topLimit),
-    topGeneralVlessNodes: rankedGeneral.filter((r) => r.type === "vless").slice(0, topLimit),
-    topGeneralAllNodes: rankedGeneral.slice(0, topLimit),
-    allResults: results.sort((a, b) => b.generalScore - a.generalScore),
-  };
-
-  const outPath = path.join(resolvedOut, "benchmark-latest.json");
-  fs.writeFileSync(outPath, JSON.stringify(report, null, 2) + "\n", "utf8");
-  return report;
 }

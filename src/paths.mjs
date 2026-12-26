@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -130,23 +131,85 @@ export function findThroneDir(explicitDir) {
   return foundExe ? path.dirname(foundExe) : null;
 }
 
-export function detectPhysicalInterface() {
-  const ifaces = os.networkInterfaces();
-  const skipRe = /tun|tap|tailscale|radmin|vethernet|hyper-v|loopback|wintun|wireguard|zerotier|hamachi|nord|mullvad/i;
-  let fallback = null;
+const VIRTUAL_INTERFACE_RE =
+  /tun|tap|tailscale|radmin|vethernet|hyper-v|loopback|wintun|wireguard|zerotier|hamachi|nord|mullvad|proton|virtualbox|vbox|vmware|vmnet|docker|wsl|clash|sing-box|throne|nekobox|mihomo/i;
 
+function queryDefaultRouteInterfaceWindows() {
+  if (process.platform !== "win32") return null;
+  try {
+    const out = execFileSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1 -ExpandProperty InterfaceAlias",
+      ],
+      { encoding: "utf8", windowsHide: true, timeout: 3000, stdio: ["ignore", "pipe", "ignore"] },
+    ).trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+export function detectPhysicalInterface({
+  interfaceName,
+  networkInterfaces,
+  defaultRouteInterface,
+} = {}) {
+  const ifaces = networkInterfaces ?? os.networkInterfaces();
+  const explicitName = (interfaceName || process.env.THRONE_SDR_INTERFACE || "").trim();
+
+  if (explicitName) {
+    const available = [];
+    for (const [name, addrs] of Object.entries(ifaces)) {
+      if (!addrs) continue;
+      for (const a of addrs) {
+        if (a.family !== "IPv4" || a.internal) continue;
+        available.push(`${name} (${a.address})`);
+        if (name.toLowerCase() === explicitName.toLowerCase()) {
+          return { interfaceName: name, ipv4: a.address };
+        }
+      }
+    }
+    const hint = available.length > 0 ? ` Available IPv4 interfaces: ${available.join(", ")}.` : "";
+    throw new Error(`Network interface "${explicitName}" not found or has no IPv4 address.${hint}`);
+  }
+
+  const candidates = [];
   for (const [name, addrs] of Object.entries(ifaces)) {
-    if (!addrs || skipRe.test(name)) continue;
+    if (!addrs || VIRTUAL_INTERFACE_RE.test(name)) continue;
     for (const a of addrs) {
       if (a.family !== "IPv4" || a.internal) continue;
       if (a.address.startsWith("169.254.") || a.address.startsWith("172.19.")) continue;
-      if (/^ethernet/i.test(name) || a.address.startsWith("192.168.")) {
-        return { interfaceName: name, ipv4: a.address };
-      }
-      if (!fallback) fallback = { interfaceName: name, ipv4: a.address };
+      candidates.push({ interfaceName: name, ipv4: a.address });
     }
   }
-  return fallback;
+
+  if (candidates.length === 0) return null;
+
+  const routeAlias =
+    defaultRouteInterface !== undefined
+      ? defaultRouteInterface
+      : candidates.length > 1
+        ? queryDefaultRouteInterfaceWindows()
+        : null;
+
+  if (routeAlias) {
+    const byRoute = candidates.find(
+      (c) => c.interfaceName.toLowerCase() === String(routeAlias).toLowerCase(),
+    );
+    if (byRoute) return byRoute;
+  }
+
+  const nonHostOnly = candidates.filter((c) => !c.ipv4.startsWith("192.168.56."));
+  const pool = nonHostOnly.length > 0 ? nonHostOnly : candidates;
+
+  const preferred = pool.find(
+    (c) => /^(?:ethernet|wi-fi|wlan|en\d)/i.test(c.interfaceName) || c.ipv4.startsWith("192.168."),
+  );
+  return preferred || pool[0];
 }
 
 export function ensureDir(dirPath) {
