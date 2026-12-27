@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/throne-core",
+    "crates/throne-cli",
+    "crates/throne-tray",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["hvvze"]
+repository = "https://github.com/hvvze/throne-sdr-toolkit"
+
+[workspace.dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.2"
+hex = "0.4"
+if-addrs = "0.13"
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+url = "2"
+webpki-roots = "0.26"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"
+opt-level = "s"

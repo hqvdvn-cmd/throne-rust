@@ -1,3 +1,11 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Frontend dependencies & incremental TS caches (embedded bundle lives in crates/throne-cli/ui-dist/)
+node_modules/
+*.tsbuildinfo
+
 # Local runtime outputs, configs & credentials (NEVER commit)
 generated/
 runtime/
@@ -14,7 +22,10 @@ nodes.txt
 *.pem
 *secret*
 *token*
-*subscription*
+*subscription*.txt
+*subscription*.json
+*subscription*.yaml
+*subscription*.yml
 *.log
 *.bak*
 
@@ -26,4 +37,3 @@ nodes.txt
 *.srs
 build/
 dist/
-node_modules/
