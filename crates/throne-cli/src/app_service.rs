@@ -12,20 +12,21 @@ use std::path::{Component, Prefix};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use throne_core::{
-    atomic_write, build_live_sing_box_config, collect_status, collect_status_with_context,
+    atomic_write, build_live_sing_box_config, collect_status_with_context,
     default_base_dir, detect_physical_interface, ensure_dir, fetch_subscription_with_info,
     find_throne_dir, format_autostart_command, generate_clash_secret,
     import_nodes_from_text, import_nodes_from_throne_db_with_sigs,
     is_symlink_or_reparse_point_metadata, is_unc_or_network_path, load_app_settings,
     load_node_sources, load_routing_config, mask_subscription_url, merge_routing_config,
     normalize_direct_dns, normalize_subscription_ids, open_local_regular_file_verified,
-    parse_proxy_uri_list,
+    parse_proxy_uri_list, query_throne_process_info,
     quick_ping_nodes, quick_ping_nodes_with_runner, redact_public_text,
     redact_secrets_preserving_local_diagnostics, reject_reparse_points_in_existing_ancestors,
     reject_reparse_points_in_path_components, relaunch_elevated, remove_nodes_by_config_sigs,
@@ -1346,6 +1347,18 @@ struct MetricsCacheState {
     last_full_bench_gen: u64,
 }
 
+#[derive(Debug, Clone)]
+struct CachedCandidates {
+    path: PathBuf,
+    content_sha256: [u8; 32],
+    candidates: Vec<NodeCandidate>,
+    /// Pre-sanitized `(clean_name, inferred_region)` parallel to `candidates` so repeated
+    /// `full_state()` calls skip re-running redaction regexes across 400+ unchanged nodes.
+    ui_meta: Vec<(String, String)>,
+}
+
+const THRONE_PROCESS_CACHE_TTL: Duration = Duration::from_secs(5);
+
 /// Core stateful application service bridging WebView2 IPC + Win32 tray with `throne-core`.
 pub struct AppService {
     out_dir: PathBuf,
@@ -1360,6 +1373,8 @@ pub struct AppService {
     last_doctor: Mutex<Option<DoctorReport>>,
     auto_check_enabled: AtomicBool,
     cached_nic: Mutex<Option<Option<String>>>,
+    candidates_cache: Mutex<Option<CachedCandidates>>,
+    throne_process_cache: Mutex<Option<(Instant, ThroneProcessInfo)>>,
     shutting_down: Arc<AtomicBool>,
     startup_warnings: Mutex<Vec<String>>,
     autostart: Arc<dyn AutostartBackend>,
@@ -1396,6 +1411,8 @@ impl AppService {
             last_doctor: Mutex::new(None),
             auto_check_enabled: AtomicBool::new(auto_check),
             cached_nic: Mutex::new(None),
+            candidates_cache: Mutex::new(None),
+            throne_process_cache: Mutex::new(None),
             shutting_down: Arc::new(AtomicBool::new(false)),
             startup_warnings: Mutex::new(Vec::new()),
             autostart: Arc::new(WindowsAutostartRegistry),
@@ -1433,6 +1450,8 @@ impl AppService {
             last_doctor: Mutex::new(None),
             auto_check_enabled: AtomicBool::new(auto_check),
             cached_nic: Mutex::new(Some(physical_nic)),
+            candidates_cache: Mutex::new(None),
+            throne_process_cache: Mutex::new(None),
             shutting_down: Arc::new(AtomicBool::new(false)),
             startup_warnings: Mutex::new(Vec::new()),
             autostart: Arc::new(MemoryAutostartRegistry::new()),
@@ -2077,15 +2096,27 @@ impl AppService {
         .candidates
     }
 
-    fn load_candidates(&self) -> Vec<NodeCandidate> {
+    fn invalidate_candidates_cache(&self) {
+        *self.candidates_cache.lock().unwrap() = None;
+    }
+
+    fn load_candidates_with_ui_meta(&self) -> (Vec<NodeCandidate>, Vec<(String, String)>) {
         let Some(path) = self.resolved_nodes_file() else {
-            return Vec::new();
+            self.invalidate_candidates_cache();
+            return (Vec::new(), Vec::new());
         };
         let Ok(raw) = fs::read_to_string(&path) else {
-            return Vec::new();
+            self.invalidate_candidates_cache();
+            return (Vec::new(), Vec::new());
         };
+        let content_sha256: [u8; 32] = Sha256::digest(raw.as_bytes()).into();
+        if let Some(ref cached) = *self.candidates_cache.lock().unwrap() {
+            if cached.path == path && cached.content_sha256 == content_sha256 {
+                return (cached.candidates.clone(), cached.ui_meta.clone());
+            }
+        }
         let mut seen_sigs = HashSet::new();
-        parse_proxy_uri_list(
+        let parsed: Vec<NodeCandidate> = parse_proxy_uri_list(
             &raw,
             ParseOptions {
                 dedupe_by_endpoint: false,
@@ -2095,7 +2126,26 @@ impl AppService {
         .candidates
         .into_iter()
         .filter(|c| !c.config_sig.is_empty() && seen_sigs.insert(c.config_sig.clone()))
-        .collect()
+        .collect();
+        let ui_meta: Vec<(String, String)> = parsed
+            .iter()
+            .map(|c| {
+                let clean = sanitize_ui_node_name(&c.name, c.protocol, c.id);
+                let region = infer_region_from_node_name(&clean);
+                (clean, region)
+            })
+            .collect();
+        *self.candidates_cache.lock().unwrap() = Some(CachedCandidates {
+            path,
+            content_sha256,
+            candidates: parsed.clone(),
+            ui_meta: ui_meta.clone(),
+        });
+        (parsed, ui_meta)
+    }
+
+    fn load_candidates(&self) -> Vec<NodeCandidate> {
+        self.load_candidates_with_ui_meta().0
     }
 
     fn load_latest_benchmark(&self) -> Option<BenchmarkReport> {
@@ -2122,13 +2172,37 @@ impl AppService {
                 None,
             )
         } else {
-            collect_status(Some(&self.out_dir))
+            let now = Instant::now();
+            let throne_proc = {
+                let mut cache = self.throne_process_cache.lock().unwrap();
+                if let Some((checked_at, ref info)) = *cache {
+                    if now.duration_since(checked_at) < THRONE_PROCESS_CACHE_TTL {
+                        info.clone()
+                    } else {
+                        let fresh = query_throne_process_info();
+                        *cache = Some((now, fresh.clone()));
+                        fresh
+                    }
+                } else {
+                    let fresh = query_throne_process_info();
+                    *cache = Some((now, fresh.clone()));
+                    fresh
+                }
+            };
+            collect_status_with_context(
+                Some(&self.out_dir),
+                "ThroneSdrToolkitHourlyCheck",
+                Some(throne_proc),
+                None,
+                None,
+            )
         }
     }
 
     fn build_ui_nodes(
         &self,
         candidates: &[NodeCandidate],
+        ui_meta: &[(String, String)],
         benchmark: Option<&BenchmarkReport>,
         status: &StatusSnapshot,
         sources: &BTreeMap<String, NodeSourceRecord>,
@@ -2159,8 +2233,16 @@ impl AppService {
 
         candidates
             .iter()
-            .map(|c| {
-                let clean_name = sanitize_ui_node_name(&c.name, c.protocol, c.id);
+            .enumerate()
+            .map(|(idx, c)| {
+                let (clean_name, inferred_region) = match ui_meta.get(idx) {
+                    Some((clean, region)) => (clean.clone(), region.clone()),
+                    None => {
+                        let clean = sanitize_ui_node_name(&c.name, c.protocol, c.id);
+                        let region = infer_region_from_node_name(&clean);
+                        (clean, region)
+                    }
+                };
                 let (source_kind, subscription_id, subscription_name) =
                     if let Some(rec) = sources.get(&c.config_sig) {
                         let resolved_sub_name = rec
@@ -2181,7 +2263,6 @@ impl AppService {
                     .get(c.config_sig.as_str())
                     .copied()
                     .or_else(|| bench_by_id.get(&c.id).copied());
-                let inferred_region = infer_region_from_node_name(&clean_name);
                 let mut row = if let Some(b) = matched_bench {
                     let udp_loss = if b.udp.sent > 0 {
                         Some(b.udp.loss_pct)
@@ -2334,7 +2415,7 @@ impl AppService {
             }
         };
         let physical_nic = self.physical_nic();
-        let candidates = self.load_candidates();
+        let (candidates, ui_meta) = self.load_candidates_with_ui_meta();
         let benchmark = self.load_latest_benchmark();
         let sources = self.node_sources.lock().unwrap().clone();
 
@@ -2384,6 +2465,7 @@ impl AppService {
             .collect();
         let nodes = self.build_ui_nodes(
             &candidates,
+            &ui_meta,
             benchmark.as_ref(),
             &status,
             &sources,
@@ -4118,6 +4200,7 @@ impl AppService {
 
         let summary = import_nodes_from_text(&self.out_dir, &links.join("\n"), false)
             .map_err(ServiceError::from_core)?;
+        self.invalidate_candidates_cache();
 
         let display_name = name
             .map(str::trim)
@@ -4345,6 +4428,7 @@ impl AppService {
             let nodes_path = self.out_dir.join("nodes.txt");
             remove_nodes_by_config_sigs(&nodes_path, &removed_sigs)
                 .map_err(ServiceError::from_core)?;
+            self.invalidate_candidates_cache();
         }
 
         self.update_node_sources(|sources| {
@@ -4631,11 +4715,13 @@ impl AppService {
         let orig_sources_map = self.node_sources.lock().unwrap().clone();
 
         remove_nodes_by_config_sigs(&nodes_path, &removed_sigs).map_err(ServiceError::from_core)?;
+        self.invalidate_candidates_cache();
 
         if let Err(err) = self.update_node_sources(|sources| {
             sources.remove(sig);
         }) {
             *self.node_sources.lock().unwrap() = orig_sources_map;
+            self.invalidate_candidates_cache();
             if let Err(rb_err) = atomic_write(&nodes_path, &orig_nodes_bytes) {
                 return Err(ServiceError::new(
                     "DESYNC_ERROR",
@@ -4660,6 +4746,7 @@ impl AppService {
             Ok(())
         }) {
             *self.node_sources.lock().unwrap() = orig_sources_map;
+            self.invalidate_candidates_cache();
             let mut rb_errors = Vec::new();
             if let Err(e) = atomic_write(&nodes_path, &orig_nodes_bytes) {
                 rb_errors.push(format!("nodes.txt: {e}"));
@@ -4792,6 +4879,7 @@ impl AppService {
         }
         let summary = import_nodes_from_text(&self.out_dir, text, replace)
             .map_err(ServiceError::from_core)?;
+        self.invalidate_candidates_cache();
 
         self.update_node_sources(|sources| {
             if replace {
@@ -4900,6 +4988,7 @@ impl AppService {
 
         let (summary, extracted_sigs) = import_nodes_from_throne_db_with_sigs(&db_path, &self.out_dir)
             .map_err(ServiceError::from_core)?;
+        self.invalidate_candidates_cache();
         let _ = self.update_settings_and_save(|s| s.nodes_path = None);
 
         // Attach NodeOwner::ThroneDb to EVERY extracted DB node signature, preserving existing

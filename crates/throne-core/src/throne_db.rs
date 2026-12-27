@@ -232,11 +232,14 @@ pub fn query_throne_process_info() -> ThroneProcessInfo {
     ThroneProcessInfo::default()
 }
 
-fn legacy_toolkit_name_re() -> Regex {
-    Regex::new(
-        r"(?i)^(?:\[OFFLINE\]|\[(?:(?:[ABCD]|noUDP)\s+)?(?:\d+(?:\.\d+)?(?:M|Mbps)|HTTPS)(?:\s*\|\s*[^\]]+|\s+[^\]]+)?\])\s",
-    )
-    .expect("valid legacy toolkit name regex")
+fn legacy_toolkit_name_re() -> &'static Regex {
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^(?:\[OFFLINE\]|\[(?:(?:[ABCD]|noUDP)\s+)?(?:\d+(?:\.\d+)?(?:M|Mbps)|HTTPS)(?:\s*\|\s*[^\]]+|\s+[^\]]+)?\])\s",
+        )
+        .expect("valid legacy toolkit name regex")
+    });
+    &RE
 }
 
 struct ExistingProfileRow {

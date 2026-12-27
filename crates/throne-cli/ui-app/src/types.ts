@@ -192,11 +192,15 @@ export type Push =
   | { type: "state"; state: AppStatePayload }
   | { type: "notice"; message: string }
   | { type: "tick"; vpn: Vpn; logs: LogEntry[]; busy: Busy };
-export type ViewProps = {
+export type Destination = {
+  layerId?: string;
+  groupId?: string;
+  createGroup?: boolean;
+};
+export type ViewProps = Destination & {
   state: State;
   lang: Lang;
-  navigate: (view: View, layerId?: string) => void;
-  layerId?: string;
+  navigate: (view: View, destination?: Destination) => void;
   run: import("./ipc").Run;
   pending: ReadonlySet<string>;
   frame: Frame;

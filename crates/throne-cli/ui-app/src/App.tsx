@@ -16,7 +16,7 @@ import {
   snapshot,
   type Run,
 } from "./ipc";
-import type { Frame, State, View } from "./types";
+import type { Destination, Frame, State, View } from "./types";
 import { translate } from "./i18n";
 import { OverviewView } from "./views/OverviewView";
 import { ServersView } from "./views/ServersView";
@@ -55,10 +55,11 @@ const icons = {
 const views = Object.keys(screens) as View[];
 export default function App() {
   const [state, setState] = useState<State | null>(null);
-  const [page, setPage] = useState<{ view: View; layerId?: string }>({
+  const [page, setPage] = useState<Destination & { view: View }>({
     view: "overview",
   });
-  const navigate = (view: View, layerId?: string) => setPage({ view, layerId });
+  const navigate = (view: View, destination?: Destination) =>
+    setPage({ view, ...destination });
   const advanced = state?.settings.uiMode === "advanced";
   const allowed = views.filter(
     (v) => advanced || (v !== "routing" && v !== "logs"),
@@ -100,7 +101,11 @@ export default function App() {
         setNotice(error);
       return { ok: false, error };
     }
-    return { ok: true };
+    return {
+      ok: true,
+      createdGroupId:
+        payload && "group" in payload ? payload.group?.id : undefined,
+    };
   };
   useEffect(() => {
     function suppressMenu(event: MouseEvent) {
@@ -281,6 +286,8 @@ export default function App() {
           run={run}
           navigate={navigate}
           layerId={page.layerId}
+          groupId={page.groupId}
+          createGroup={page.createGroup}
           pending={pending}
         />
       </main>

@@ -5690,3 +5690,88 @@ fn v4_delete_node_guards_active_vpn_external_nodes_path_and_rolls_back_on_write_
     );
     assert_eq!(reloaded.direct_dns_server, "8.8.8.8");
 }
+
+#[test]
+fn v4_candidates_cache_invalidates_on_same_len_same_mtime_edit_and_nodes_path_switch() {
+    let tmp = TempDir::new("v4-cache-content-fingerprint");
+    let (service, _, _) = make_service(tmp.path(), false);
+
+    let proto = "vless";
+    let mut lines = Vec::with_capacity(450);
+    for i in 0..450u32 {
+        let uuid = format!(
+            "{:08x}-1111-4111-8111-{:012x}",
+            0x2000_0000 + i,
+            0x1000_0000_0000 + i as u64
+        );
+        lines.push(format!(
+            "{proto}://{uuid}@198.51.100.{}:443?encryption=none&security=tls&sni=relay.example.com#🇫🇮%20LTE%20#{i}%20Финляндия",
+            (i % 24) + 1
+        ));
+    }
+    let bulk = format!("{}\n", lines.join("\n"));
+    let (_, imported) = service.import_nodes_text(&bulk, true).unwrap();
+    assert_eq!(imported.nodes.len(), 450);
+    assert_eq!(imported.nodes[0].region, "FI");
+
+    // Repeated full_state() reads hit the SHA-256 content cache cleanly.
+    for _ in 0..3 {
+        let snap = service.full_state();
+        assert_eq!(snap.nodes.len(), 450);
+    }
+
+    // Deleting a node reflects 449 nodes immediately.
+    let target_sig = imported.nodes[0].config_sig.clone();
+    let after_del = service.delete_node(&target_sig).unwrap();
+    assert_eq!(after_del.nodes.len(), 449);
+    assert!(!after_del.nodes.iter().any(|n| n.config_sig == target_sig));
+
+    // External same-length edit with restored mtime MUST still invalidate the content-hashed cache.
+    let nodes_path = tmp.path().join("nodes.txt");
+    let orig_mtime = fs::metadata(&nodes_path).unwrap().modified().unwrap();
+    let orig_text = fs::read_to_string(&nodes_path).unwrap();
+    assert!(orig_text.contains("20000001-1111-4111-8111-"));
+    let replaced_text = orig_text.replacen(
+        "20000001-1111-4111-8111-",
+        "99999991-1111-4111-8111-",
+        1,
+    );
+    assert_eq!(orig_text.len(), replaced_text.len());
+    fs::write(&nodes_path, &replaced_text).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&nodes_path)
+        .unwrap()
+        .set_modified(orig_mtime)
+        .unwrap();
+    assert_eq!(fs::metadata(&nodes_path).unwrap().len(), orig_text.len() as u64);
+    assert_eq!(fs::metadata(&nodes_path).unwrap().modified().unwrap(), orig_mtime);
+
+    let old_sig = after_del.nodes[0].config_sig.clone();
+    let after_external = service.full_state();
+    assert_eq!(after_external.nodes.len(), 449);
+    assert!(
+        !after_external.nodes.iter().any(|n| n.config_sig == old_sig),
+        "external same-len same-mtime replacement must invalidate candidate cache"
+    );
+
+    // Switching nodesPath via saveSettings must reflect the new file immediately.
+    let alt_path = tmp.path().join("alt-nodes.txt");
+    let alt_uuid = format!("{:08x}-2222-4222-8222-{:012x}", 0xaaaa_aaaa_u32, 0x2222_2222_2222_u64);
+    let alt_uri = format!(
+        "{proto}://{alt_uuid}@198.51.100.77:443?encryption=none&security=tls&sni=alt.example.com#🇩🇪%20Frankfurt%20Alt\n"
+    );
+    fs::write(&alt_path, &alt_uri).unwrap();
+    let sw = service.execute_command(
+        parse_ipc_envelope(&serde_json::json!({
+            "id": "sw-nodes-path",
+            "cmd": "saveSettings",
+            "payload": { "nodesPath": alt_path.to_string_lossy() }
+        }).to_string())
+        .unwrap(),
+    );
+    assert!(sw.reply.ok, "saveSettings nodesPath failed: {:?}", sw.reply.error);
+    let after_switch = service.full_state();
+    assert_eq!(after_switch.nodes.len(), 1);
+    assert_eq!(after_switch.nodes[0].region, "DE");
+}

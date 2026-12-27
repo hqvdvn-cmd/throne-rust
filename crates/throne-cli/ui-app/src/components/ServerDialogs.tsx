@@ -62,6 +62,7 @@ export function Membership({
           <GroupEditor
             lang={lang}
             run={run}
+            nodes={state.nodes}
             nodeSigs={[node.configSig]}
             trigger={
               <button>
@@ -82,11 +83,13 @@ export function RemoveCollection({
   id,
   name,
   subscription,
+  labelled,
   onRemoved,
 }: Props & {
   id: string;
   name: string;
   subscription: boolean;
+  labelled?: boolean;
   onRemoved: () => void;
 }) {
   const t = translate(lang);
@@ -99,14 +102,15 @@ export function RemoveCollection({
       description={name}
       trigger={
         <button
-          className="icon-btn compact"
-          aria-label={t("remove") + " · " + name}
+          className={labelled ? "danger" : "icon-btn compact"}
+          aria-label={labelled ? undefined : t("remove") + " · " + name}
           onClick={() => {
             setRemoveNodes(false);
             setError("");
           }}
         >
           <Trash2 />
+          {labelled && t("deleteGroup")}
         </button>
       }
     >

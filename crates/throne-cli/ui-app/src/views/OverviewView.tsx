@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   Activity,
   Plus,
@@ -21,7 +21,7 @@ import {
 } from "lucide-react";
 import { Modal, Segments, Toggle } from "../components/Controls";
 import { TrafficChart } from "../components/Charts";
-import { GroupEditor } from "../components/GroupEditor";
+
 import { useServerMenu } from "../components/ServerContextMenu";
 import {
   activeServer,
@@ -48,7 +48,7 @@ export function OverviewView(props: ViewProps) {
       (c) => pending.has(c),
     );
   const selected = connected ? vpn.activeProfile : settings.selectedProfile;
-  const ordered = [...nodes].sort(fastestFirst);
+  const ordered = useMemo(() => [...nodes].sort(fastestFirst), [nodes]);
   const { handlers, menu } = useServerMenu(props);
   const group =
     selected.kind === "group"
@@ -59,11 +59,11 @@ export function OverviewView(props: ViewProps) {
       ? nodes.find((n) => n.configSig === selected.configSig)
       : undefined;
   const active = activeServer(state);
-  const best =
-    group &&
-    ordered.find(
-      (n) => group.nodeSigs.includes(n.configSig) && n.alive !== false,
-    );
+  const best = useMemo(() => {
+    if (!group) return;
+    const members = new Set(group.nodeSigs);
+    return ordered.find((n) => members.has(n.configSig) && n.alive !== false);
+  }, [group, ordered]);
   const endpoint = active ?? node ?? best;
   const name =
     group?.name ??
@@ -85,7 +85,7 @@ export function OverviewView(props: ViewProps) {
     name: string,
     detail: string,
     Icon: typeof Server,
-    disabled = false,
+    manageEmpty?: () => void,
   ) {
     const current =
       profile.kind === selected.kind &&
@@ -106,9 +106,10 @@ export function OverviewView(props: ViewProps) {
         className="quick-choice"
         aria-haspopup={profile.kind === "singleNode" ? "menu" : undefined}
         {...(profile.kind === "singleNode" ? handlers(profile.configSig) : {})}
-        disabled={changing || disabled}
+        disabled={changing && !manageEmpty}
         aria-pressed={current}
         onClick={() => {
+          if (manageEmpty) return manageEmpty();
           if (!current) void run("switchProfile", { profile });
         }}
       >
@@ -119,13 +120,22 @@ export function OverviewView(props: ViewProps) {
       </button>
     );
   }
-  const choices = ordered.filter((n) => n.alive !== false).slice(0, 5);
-  if (node && !choices.includes(node)) choices.splice(0, 0, node);
-  const visible = choices.slice(0, 5);
-  const nodeSigs =
-    tab === "groups"
-      ? [...new Set(group ? group.nodeSigs : groups.flatMap((g) => g.nodeSigs))]
-      : (tab === "profilesTab" ? nodes : visible).map((n) => n.configSig);
+  const visible = useMemo(() => {
+    const choices = ordered.filter((n) => n.alive !== false).slice(0, 5);
+    if (node && !choices.includes(node)) choices.unshift(node);
+    return choices.slice(0, 5);
+  }, [ordered, node]);
+  const nodeSigs = useMemo(
+    () =>
+      tab === "groups"
+        ? [
+            ...new Set(
+              group ? group.nodeSigs : groups.flatMap((g) => g.nodeSigs),
+            ),
+          ]
+        : (tab === "profilesTab" ? nodes : visible).map((n) => n.configSig),
+    [tab, group, groups, nodes, visible],
+  );
   return (
     <div className="stack overview">
       <section className="panel connection">
@@ -242,7 +252,7 @@ export function OverviewView(props: ViewProps) {
                   aria-label={label}
                   onClick={() => {
                     if (settings.uiMode === "advanced")
-                      navigate("routing", layer.id);
+                      navigate("routing", { layerId: layer.id });
                   }}
                 >
                   <Settings />
@@ -355,20 +365,17 @@ export function OverviewView(props: ViewProps) {
             ]}
           />
           {tab === "groups" && (
-            <GroupEditor
-              lang={lang}
-              run={run}
-              trigger={
-                <button className="create-group">
-                  <Plus />
-                  {t("newGroup")}
-                </button>
-              }
-            />
+            <button
+              className="create-group"
+              onClick={() => navigate("servers", { createGroup: true })}
+            >
+              <Plus />
+              {t("newGroup")}
+            </button>
           )}
           <div className="quick-list">
             {tab === "servers" ? (
-              choices.length ? (
+              visible.length ? (
                 visible.map((n) =>
                   choose(
                     { kind: "singleNode", configSig: n.configSig },
@@ -385,15 +392,28 @@ export function OverviewView(props: ViewProps) {
             ) : tab === "groups" ? (
               <>
                 {!groups.length && <p>{t("noGroups")}</p>}
-                {groups.map((g) =>
-                  choose(
-                    { kind: "group", groupId: g.id },
-                    g.name,
-                    count(lang, g.nodeSigs.length, "node"),
-                    Folder,
-                    !g.nodeSigs.length,
-                  ),
-                )}
+                {groups.map((g) => {
+                  const manage = () => navigate("servers", { groupId: g.id });
+                  return (
+                    <div className="quick-group" key={g.id}>
+                      {choose(
+                        { kind: "group", groupId: g.id },
+                        g.name,
+                        count(lang, g.nodeSigs.length, "node"),
+                        Folder,
+                        g.nodeSigs.length ? undefined : manage,
+                      )}
+                      <button
+                        className="icon-btn"
+                        title={t("manageGroup")}
+                        aria-label={t("manageGroup") + " · " + g.name}
+                        onClick={manage}
+                      >
+                        <SlidersHorizontal />
+                      </button>
+                    </div>
+                  );
+                })}
               </>
             ) : (
               (

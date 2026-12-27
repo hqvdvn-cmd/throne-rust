@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   ClipboardPaste,
   Activity,
@@ -7,7 +7,8 @@ import {
   ChevronDown,
   Database,
   Gauge,
-  Link2,
+  Folder,
+  FolderMinus,
   Pencil,
   Plus,
   RefreshCw,
@@ -75,7 +76,7 @@ export function ServersView(props: ViewProps) {
   const { lang, run, state, pending } = props,
     { nodes, subscriptions, groups, busy } = state,
     t = translate(lang);
-  const { handlers, menu } = useServerMenu(props);
+
   const [expanded, setExpanded] = useState({
     subscriptions: true,
     groups: true,
@@ -83,33 +84,91 @@ export function ServersView(props: ViewProps) {
   const activeNode = activeServer(state);
   const changing = changingServer(props);
   const advanced = state.settings.uiMode === "advanced";
-  const [selected, setSelected] = useState(""),
+  const searchInput = useRef<HTMLInputElement>(null);
+  const manageButton = useRef<HTMLButtonElement>(null);
+  const redirectedGroupId = useRef<string>(undefined);
+  const [selected, setSelected] = useState(
+      props.groupId ? "g:" + props.groupId : "",
+    ),
     [query, setQuery] = useState(""),
     [protocol, setProtocol] = useState<Filter>("all");
   if (!advanced && protocol !== "all") setProtocol("all");
   const group = groups.find((g) => "g:" + g.id === selected),
     sub = subscriptions.find((s) => "s:" + s.id === selected);
-  const members = group && new Set(group.nodeSigs);
-  const search = query.trim().toLowerCase();
-  const rows = nodes.filter(
-    (n) =>
-      (!sub || n.subscriptionId === sub.id) &&
-      (!members || members.has(n.configSig)) &&
-      (protocol === "all" || n.protocol === protocol) &&
-      [n.name, n.region, n.subscriptionName, n.protocol, protocols[n.protocol]]
-        .join(" ")
-        .toLowerCase()
-        .includes(search),
+  function onCreated(id: string) {
+    if (props.createGroup) redirectedGroupId.current = id;
+    setSelected("g:" + id);
+    setQuery("");
+    setProtocol("all");
+    setExpanded((prev) => ({ ...prev, groups: true }));
+  }
+  function dismissCreateGroup() {
+    const groupId = redirectedGroupId.current;
+    redirectedGroupId.current = undefined;
+    props.navigate("servers", groupId ? { groupId } : undefined);
+    requestAnimationFrame(() =>
+      (groupId ? manageButton.current : searchInput.current)?.focus(),
+    );
+  }
+  function removeMember(sig: string) {
+    if (!group) return;
+    const trigger = document.activeElement;
+    void run("setGroupNodes", {
+      id: group.id,
+      nodeSigs: group.nodeSigs.filter((id) => id !== sig),
+    }).then((result) => {
+      if (result.ok)
+        requestAnimationFrame(() => {
+          if (
+            trigger &&
+            !trigger.isConnected &&
+            document.activeElement === document.body
+          )
+            manageButton.current?.focus();
+        });
+    });
+  }
+  const { handlers, menu } = useServerMenu(
+    props,
+    group ? removeMember : undefined,
   );
-  rows.sort(fastestFirst);
-  const scope =
-    search || protocol !== "all"
-      ? { nodeSigs: rows.map((n) => n.configSig) }
-      : group
-        ? { groupId: group.id }
-        : sub
-          ? { subscriptionId: sub.id }
-          : {};
+  const members = useMemo(() => group && new Set(group.nodeSigs), [group]);
+  const emptyGroup = group && !members?.size;
+
+  const search = query.trim().toLowerCase();
+  const rows = useMemo(
+    () =>
+      nodes
+        .filter(
+          (n) =>
+            (!sub || n.subscriptionId === sub.id) &&
+            (!members || members.has(n.configSig)) &&
+            (protocol === "all" || n.protocol === protocol) &&
+            [
+              n.name,
+              n.region,
+              n.subscriptionName,
+              n.protocol,
+              protocols[n.protocol],
+            ]
+              .join(" ")
+              .toLowerCase()
+              .includes(search),
+        )
+        .sort(fastestFirst),
+    [nodes, sub, members, protocol, search],
+  );
+  const scope = useMemo(
+    () =>
+      search || protocol !== "all"
+        ? { nodeSigs: rows.map((n) => n.configSig) }
+        : group
+          ? { groupId: group.id }
+          : sub
+            ? { subscriptionId: sub.id }
+            : {},
+    [search, protocol, rows, group, sub],
+  );
   const testing = testingServers(props);
   function addCollection(key: "groups" | "subscriptions", compact = false) {
     const label = t(key === "groups" ? "newGroup" : "addSubscription");
@@ -125,7 +184,13 @@ export function ServersView(props: ViewProps) {
       </button>
     );
     return key === "groups" ? (
-      <GroupEditor lang={lang} run={run} trigger={trigger} />
+      <GroupEditor
+        nodes={nodes}
+        onCreated={onCreated}
+        lang={lang}
+        run={run}
+        trigger={trigger}
+      />
     ) : (
       <ImportDialog
         lang={lang}
@@ -137,10 +202,20 @@ export function ServersView(props: ViewProps) {
   }
   return (
     <div className="stack servers" data-advanced={advanced}>
+      {props.createGroup && (
+        <GroupEditor
+          nodes={nodes}
+          onCreated={onCreated}
+          onDismiss={dismissCreateGroup}
+          lang={lang}
+          run={run}
+        />
+      )}
       <div className="toolbar">
         <label className="search">
           <Search />
           <input
+            ref={searchInput}
             type="search"
             aria-label={t("search")}
             placeholder={t("search")}
@@ -200,7 +275,7 @@ export function ServersView(props: ViewProps) {
           {(
             [
               ["subscriptions", subscriptions, Database],
-              ["groups", groups, Link2],
+              ["groups", groups, Folder],
             ] as const
           ).map(([key, items, Icon]) => (
             <div key={key} className="collection-section">
@@ -261,6 +336,8 @@ export function ServersView(props: ViewProps) {
                           lang={lang}
                           run={run}
                           group={item}
+                          nodes={nodes}
+                          renameOnly
                           trigger={
                             <button
                               className="icon-btn compact"
@@ -320,6 +397,51 @@ export function ServersView(props: ViewProps) {
               ]}
             />
           )}
+          {group && (
+            <div className="panel group-panel">
+              <div>
+                <h2>{group.name}</h2>
+                <small>{count(lang, group.nodeSigs.length, "node")}</small>
+              </div>
+              <div className="actions">
+                <GroupEditor
+                  key={group.id}
+                  lang={lang}
+                  nodes={nodes}
+                  run={run}
+                  group={group}
+                  trigger={
+                    <button ref={manageButton}>
+                      <Plus />
+                      {t("chooseServers")}
+                    </button>
+                  }
+                />
+                <GroupEditor
+                  lang={lang}
+                  nodes={nodes}
+                  run={run}
+                  group={group}
+                  renameOnly
+                  trigger={
+                    <button>
+                      <Pencil />
+                      {t("rename")}
+                    </button>
+                  }
+                />
+                <RemoveCollection
+                  labelled
+                  lang={lang}
+                  run={run}
+                  id={group.id}
+                  name={group.name}
+                  subscription={false}
+                  onRemoved={() => setSelected("")}
+                />
+              </div>
+            </div>
+          )}
           <div className="panel table-panel">
             {rows.length ? (
               <div className="table-wrap">
@@ -336,7 +458,7 @@ export function ServersView(props: ViewProps) {
                         </>
                       )}
                       <th aria-sort="ascending">{t("ping")}</th>
-                      {advanced && (
+                      {(advanced || group) && (
                         <th>
                           <span className="sr-only">{t("membership")}</span>
                         </th>
@@ -399,16 +521,46 @@ export function ServersView(props: ViewProps) {
                                 ? Math.round(ping) + " " + t("ms")
                                 : "—"}
                           </td>
-                          {advanced && (
+                          {group ? (
                             <td>
-                              <Membership node={n} {...props} />
+                              <button
+                                className="icon-btn compact"
+                                aria-label={t("removeMember") + " · " + n.name}
+                                title={t("removeMember")}
+                                disabled={pending.has("setGroupNodes")}
+                                onClick={() => removeMember(n.configSig)}
+                              >
+                                <FolderMinus />
+                              </button>
                             </td>
+                          ) : (
+                            advanced && (
+                              <td>
+                                <Membership node={n} {...props} />
+                              </td>
+                            )
                           )}
                         </tr>
                       );
                     })}
                   </tbody>
                 </table>
+              </div>
+            ) : emptyGroup ? (
+              <div className="empty stack">
+                <p>{t("emptyGroup")}</p>
+                <GroupEditor
+                  nodes={nodes}
+                  group={group}
+                  run={run}
+                  lang={lang}
+                  trigger={
+                    <button>
+                      <Plus />
+                      {t("addServers")}
+                    </button>
+                  }
+                />
               </div>
             ) : (
               <p className="empty">

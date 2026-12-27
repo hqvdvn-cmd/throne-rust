@@ -382,33 +382,48 @@ impl Default for ParseOptions {
     }
 }
 
-fn toolkit_prefix_re() -> Regex {
-    Regex::new(
-        r"(?i)^(?:\[(?:OFFLINE|NOT TESTED|OUT OF TOP)\]|\[(?:(?:[ABCD]|noUDP)\s+)?(?:\d+(?:\.\d+)?(?:M|Mbps)|HTTPS)(?:\s*\|\s*[^\]]+|\s+[^\]]+)?\]|\[(?:[ABCD]|noUDP)\s*\|\s*[^\]]+\])\s*",
-    )
-    .expect("valid toolkit prefix regex")
+fn toolkit_prefix_re() -> &'static Regex {
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^(?:\[(?:OFFLINE|NOT TESTED|OUT OF TOP)\]|\[(?:(?:[ABCD]|noUDP)\s+)?(?:\d+(?:\.\d+)?(?:M|Mbps)|HTTPS)(?:\s*\|\s*[^\]]+|\s+[^\]]+)?\]|\[(?:[ABCD]|noUDP)\s*\|\s*[^\]]+\])\s*",
+        )
+        .expect("valid toolkit prefix regex")
+    });
+    &RE
 }
 
-fn placeholder_host_re() -> Regex {
-    Regex::new(
-        r"(?i)^(?:192\.0\.2\.\d+|198\.51\.100\.\d+|203\.0\.113\.\d+|example\.com|example\.org|example\.net|.*\.example\.(?:com|org|net))$",
-    )
-    .expect("valid placeholder host regex")
+fn placeholder_host_re() -> &'static Regex {
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^(?:192\.0\.2\.\d+|198\.51\.100\.\d+|203\.0\.113\.\d+|example\.com|example\.org|example\.net|.*\.example\.(?:com|org|net))$",
+        )
+        .expect("valid placeholder host regex")
+    });
+    &RE
 }
 
-fn placeholder_cred_re() -> Regex {
-    Regex::new(r"(?i)(?:REPLACE_ME|0{8}-0{4}-0{4}-0{4}-0{12}|1{8}-1{4}-1{4}-1{4}-1{12})")
-        .expect("valid placeholder cred regex")
+fn placeholder_cred_re() -> &'static Regex {
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)(?:REPLACE_ME|0{8}-0{4}-0{4}-0{4}-0{12}|1{8}-1{4}-1{4}-1{4}-1{12})")
+            .expect("valid placeholder cred regex")
+    });
+    &RE
 }
 
-fn any_proxy_uri_re() -> Regex {
-    Regex::new(r"(?i)(?:vless|hysteria2|hy2|vmess|trojan|ss|ssr|tuic)://")
-        .expect("valid proxy uri regex")
+fn any_proxy_uri_re() -> &'static Regex {
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)(?:vless|hysteria2|hy2|vmess|trojan|ss|ssr|tuic)://")
+            .expect("valid proxy uri regex")
+    });
+    &RE
 }
 
-fn supported_uri_prefix_re() -> Regex {
-    Regex::new(r"(?i)^(?:vless|hysteria2|hy2|trojan|ss|vmess|tuic)://")
-        .expect("valid supported uri prefix regex")
+fn supported_uri_prefix_re() -> &'static Regex {
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:vless|hysteria2|hy2|trojan|ss|vmess|tuic)://")
+            .expect("valid supported uri prefix regex")
+    });
+    &RE
 }
 
 /// Remove one or more toolkit-generated metric/status prefixes while preserving user tags like `[DE]`.

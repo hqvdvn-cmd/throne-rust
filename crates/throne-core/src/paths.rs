@@ -860,15 +860,21 @@ pub fn find_throne_dir(explicit_dir: Option<&Path>) -> Option<PathBuf> {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
 }
 
-fn virtual_interface_regex() -> Regex {
-    Regex::new(
-        r"(?i)tun|tap|tailscale|radmin|vethernet|hyper-v|loopback|wintun|wireguard|zerotier|hamachi|nord|mullvad|proton|virtualbox|vbox|vmware|vmnet|docker|wsl|clash|sing-box|throne|nekobox|mihomo",
-    )
-    .expect("valid virtual interface regex")
+fn virtual_interface_regex() -> &'static Regex {
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"(?i)tun|tap|tailscale|radmin|vethernet|hyper-v|loopback|wintun|wireguard|zerotier|hamachi|nord|mullvad|proton|virtualbox|vbox|vmware|vmnet|docker|wsl|clash|sing-box|throne|nekobox|mihomo",
+        )
+        .expect("valid virtual interface regex")
+    });
+    &RE
 }
 
-fn preferred_interface_regex() -> Regex {
-    Regex::new(r"(?i)^(?:ethernet|wi-fi|wlan|en\d)").expect("valid preferred interface regex")
+fn preferred_interface_regex() -> &'static Regex {
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:ethernet|wi-fi|wlan|en\d)").expect("valid preferred interface regex")
+    });
+    &RE
 }
 
 #[cfg(windows)]

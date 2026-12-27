@@ -1969,3 +1969,96 @@ dialog:has(.layer-dialog) {
 .appearance-grid[data-framing="true"] .themes + h2 {
   margin-top: 0;
 }
+
+.quick-group,
+.group-panel,
+.picker-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.quick-group {
+  flex-shrink: 0;
+}
+.quick-group .quick-choice {
+  flex: 1;
+  min-width: 0;
+}
+.group-panel,
+.picker-tools {
+  flex-wrap: wrap;
+}
+.group-panel {
+  padding: 14px 16px;
+  container-type: inline-size;
+}
+.group-panel > div:first-child,
+.picker-tools strong {
+  margin-inline-end: auto;
+  overflow-wrap: anywhere;
+}
+.group-panel .actions {
+  align-items: stretch;
+  overflow-wrap: normal;
+}
+@container (min-width: 400px) {
+  .group-panel .actions {
+    flex-wrap: nowrap;
+  }
+}
+.group-panel .actions > button {
+  min-width: min-content;
+}
+@container (max-width: 545px) {
+  .group-panel .actions > button {
+    padding: 5px 7px;
+    gap: 5px;
+  }
+}
+dialog:has(.group-picker) {
+  width: min(580px, 94vw);
+}
+.group-picker {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+}
+.picker-list {
+  max-height: clamp(130px, min(42dvh, 90dvh - 322px), 420px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.picker-row {
+  padding: 7px 10px;
+  cursor: pointer;
+  border-radius: 8px;
+  gap: 12px;
+}
+.picker-row:hover,
+.picker-row:focus-within {
+  background: var(--panel-raised);
+}
+.picker-row input {
+  flex: none;
+  accent-color: var(--accent);
+  padding: 0;
+}
+.picker-row span:first-of-type {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+}
+.picker-row strong,
+.picker-row small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.picker-row span:last-child,
+.picker-tools strong {
+  font-variant-numeric: tabular-nums;
+}

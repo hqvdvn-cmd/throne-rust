@@ -981,10 +981,20 @@ fn push_ui_event(webview: &WebView, event: &serde_json::Value) {
 }
 
 fn reply_contains_state(reply: &IpcReply) -> bool {
-    let Some(serde_json::Value::Object(obj)) = reply.payload.as_ref() else {
-        return false;
+    extract_reply_state_value(reply).is_some()
+}
+
+fn extract_reply_state_value(reply: &IpcReply) -> Option<&serde_json::Value> {
+    let serde_json::Value::Object(obj) = reply.payload.as_ref()? else {
+        return None;
     };
-    obj.contains_key("state") || (obj.contains_key("vpn") && obj.contains_key("settings"))
+    if let Some(inner) = obj.get("state") {
+        return Some(inner);
+    }
+    if obj.contains_key("vpn") && obj.contains_key("settings") {
+        return reply.payload.as_ref();
+    }
+    None
 }
 
 /// Replace any stale embedded `AppStatePayload` inside a completed background worker reply
@@ -1099,6 +1109,7 @@ fn dispatch_envelope_with_vpn_gen(
     let outcome = service.execute_command_with_vpn_gen(envelope, reserved_vpn_gen);
     apply_outcome(
         from_tray,
+        false,
         outcome.reply,
         outcome.effects,
         service,
@@ -1110,9 +1121,20 @@ fn dispatch_envelope_with_vpn_gen(
     )
 }
 
+fn should_push_ui_state(
+    broadcast_state: bool,
+    window_visible: bool,
+    from_tray: bool,
+    from_background: bool,
+    has_reply_state: bool,
+) -> bool {
+    broadcast_state && window_visible && (from_tray || from_background || !has_reply_state)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_outcome(
     from_tray: bool,
+    from_background: bool,
     mut reply: IpcReply,
     effects: CommandEffects,
     service: &AppService,
@@ -1122,8 +1144,18 @@ fn apply_outcome(
     last_health: &mut HourlyRunStatus,
     last_log_seq: &mut u64,
 ) -> bool {
-    let need_fresh_state =
-        effects.refresh_tray || effects.broadcast_state || reply_contains_state(&reply);
+    let has_reply_state = reply_contains_state(&reply);
+    // Only recompute `full_state()` on the main thread when:
+    // - the reply came from a background worker (preventing stale snapshots from overwriting newer
+    //   synchronous main-thread mutations), OR
+    // - tray/UI needs a state refresh and the synchronous reply did not already include fresh state.
+    // Synchronous UI commands that already built `AppStatePayload` on the main thread reuse it
+    // directly without a second full parse/serialization round-trip.
+    let need_fresh_state = if from_background {
+        effects.refresh_tray || effects.broadcast_state || has_reply_state
+    } else {
+        (effects.refresh_tray || effects.broadcast_state) && !has_reply_state
+    };
     let fresh_full = need_fresh_state.then(|| service.full_state());
 
     if let Some(ref full) = fresh_full {
@@ -1134,20 +1166,59 @@ fn apply_outcome(
         send_reply(webview, &reply);
     }
 
-    if let Some(full) = fresh_full {
-        if effects.refresh_tray || effects.broadcast_state {
+    if effects.refresh_tray || effects.broadcast_state {
+        if let Some(ref full) = fresh_full {
             *last_health = full.status.status;
             if let Some(last) = full.logs.last() {
                 *last_log_seq = (*last_log_seq).max(last.seq);
             }
-            tray.update(TraySnapshot::from_service(service, *last_health));
+        } else if let Some(state_val) = extract_reply_state_value(&reply) {
+            if let Some(status_str) = state_val
+                .get("status")
+                .and_then(|s| s.get("status"))
+                .and_then(serde_json::Value::as_str)
+            {
+                if let Ok(parsed) = serde_json::from_value::<HourlyRunStatus>(json!(status_str)) {
+                    *last_health = parsed;
+                }
+            }
+            if let Some(seq) = state_val
+                .get("logs")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|arr| arr.last())
+                .and_then(|l| l.get("seq"))
+                .and_then(serde_json::Value::as_u64)
+            {
+                *last_log_seq = (*last_log_seq).max(seq);
+            }
+        }
+        tray.update(TraySnapshot::from_service(service, *last_health));
 
-            if effects.broadcast_state && window_visible.load(Ordering::Acquire) {
+        // Skip pushing a duplicate full-state event back to the WebView only for synchronous
+        // WebView-originated commands that just received the fresh state inside `send_reply`.
+        // Background commands still broadcast so long runs (>300s frontend timeout) update the UI.
+        let need_ui_push = should_push_ui_state(
+            effects.broadcast_state,
+            window_visible.load(Ordering::Acquire),
+            from_tray,
+            from_background,
+            has_reply_state,
+        );
+        if need_ui_push {
+            if let Some(full) = fresh_full {
                 push_ui_event(
                     webview,
                     &json!({
                         "type": "state",
                         "state": full,
+                    }),
+                );
+            } else if let Some(state_val) = extract_reply_state_value(&reply) {
+                push_ui_event(
+                    webview,
+                    &json!({
+                        "type": "state",
+                        "state": state_val,
                     }),
                 );
             }
@@ -1517,6 +1588,7 @@ pub fn run(minimized: bool) -> std::io::Result<()> {
                 }
                 let should_quit = apply_outcome(
                     from_tray,
+                    true,
                     reply,
                     effects,
                     &service,
@@ -1982,5 +2054,20 @@ mod tests {
             sizes.push(w);
         }
         assert_eq!(sizes, vec![16, 32, 48, 256]);
+    }
+
+    #[test]
+    fn should_push_ui_state_skips_only_redundant_sync_webview_replies() {
+        // Synchronous WebView reply that already embeds fresh state skips duplicate state push.
+        assert!(!should_push_ui_state(true, true, false, false, true));
+        // Background completions MUST still broadcast even when reply embeds state (guards >300s UI timeout).
+        assert!(should_push_ui_state(true, true, false, true, true));
+        // Tray-originated commands MUST broadcast to visible window.
+        assert!(should_push_ui_state(true, true, true, false, true));
+        // Replies without embedded state MUST broadcast.
+        assert!(should_push_ui_state(true, true, false, false, false));
+        // Hidden window or non-broadcast commands never push.
+        assert!(!should_push_ui_state(true, false, false, true, true));
+        assert!(!should_push_ui_state(false, true, true, true, false));
     }
 }

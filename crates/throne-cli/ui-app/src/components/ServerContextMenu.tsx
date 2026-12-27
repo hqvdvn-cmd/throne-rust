@@ -6,7 +6,7 @@ import {
   type MouseEvent,
   type KeyboardEvent,
 } from "react";
-import { Activity, FolderPlus, Power, Trash2 } from "lucide-react";
+import { Activity, FolderMinus, FolderPlus, Power, Trash2 } from "lucide-react";
 import { translate } from "../i18n";
 import {
   activeServer,
@@ -20,7 +20,10 @@ import { Membership } from "./ServerDialogs";
 
 type Anchor = { sig: string; cx: number; cy: number; trigger: HTMLElement };
 
-export function useServerMenu(props: ViewProps) {
+export function useServerMenu(
+  props: ViewProps,
+  removeMember?: (sig: string) => void,
+) {
   const [anchor, setAnchor] = useState<Anchor>();
   function handlers(sig: string) {
     function show(row: HTMLElement, x?: number, y?: number) {
@@ -64,6 +67,7 @@ export function useServerMenu(props: ViewProps) {
         {...props}
         node={node}
         anchor={anchor}
+        removeMember={removeMember}
         close={() => {
           setAnchor(undefined);
           anchor.trigger.focus({ preventScroll: true });
@@ -74,7 +78,12 @@ export function useServerMenu(props: ViewProps) {
 }
 
 function ServerContextMenu(
-  props: ViewProps & { node: ServerNode; anchor: Anchor; close: () => void },
+  props: ViewProps & {
+    removeMember?: (sig: string) => void;
+    node: ServerNode;
+    anchor: Anchor;
+    close: () => void;
+  },
 ) {
   const { node, state, run, lang, pending, anchor, close } = props;
   const t = translate(lang);
@@ -169,7 +178,10 @@ function ServerContextMenu(
       data-cx={anchor.cx}
       data-cy={anchor.cy}
       data-flip-x={(anchor.cx / 40) * innerWidth + 232 > innerWidth}
-      data-flip-y={(anchor.cy / 40) * innerHeight + 184 > innerHeight}
+      data-flip-y={
+        (anchor.cy / 40) * innerHeight + (props.removeMember ? 236 : 184) >
+        innerHeight
+      }
       onKeyDown={(e) => {
         if (e.key === "Escape" || e.key === "Tab") {
           if (e.key === "Escape") e.preventDefault();
@@ -226,6 +238,20 @@ function ServerContextMenu(
         <FolderPlus />
         {t("addToGroup")}
       </button>
+      {props.removeMember && (
+        <button
+          role="menuitem"
+          tabIndex={-1}
+          disabled={pending.has("setGroupNodes")}
+          onClick={() => {
+            close();
+            props.removeMember?.(node.configSig);
+          }}
+        >
+          <FolderMinus />
+          {t("removeMember")}
+        </button>
+      )}
       <hr role="separator" className="menu-separator" />
       <button
         role="menuitem"

@@ -58,10 +58,17 @@ type Args = {
 }[keyof Commands];
 export type Run = (
   ...args: Args
-) => Promise<{ ok: true } | { ok: false; error: string }>;
+) => Promise<
+  { ok: true; createdGroupId?: string } | { ok: false; error: string }
+>;
 type Payload =
   | AppStatePayload
-  | { state?: AppStatePayload; connections?: Connection[]; cleared?: boolean };
+  | {
+      group?: { id: string };
+      state?: AppStatePayload;
+      connections?: Connection[];
+      cleared?: boolean;
+    };
 type Reply = {
   id: string;
   ok: boolean;
