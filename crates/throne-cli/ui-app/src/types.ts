@@ -60,6 +60,12 @@ export type ServerNode = {
   alive?: boolean;
 };
 export type UiMode = "lite" | "advanced";
+export type RunningProcess = {
+  name: string;
+  hasWindow: boolean;
+  hasIcon?: boolean;
+  instanceCount: number;
+};
 export type Action = "proxy" | "direct" | "block";
 export type RuleType = "Domains" | "DomainSuffixes" | "ProcessNames" | "Cidrs";
 export type RuleKey = `${Action}${RuleType}`;

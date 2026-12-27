@@ -82,6 +82,34 @@ const words = {
   Cidrs: ["CIDR", "CIDR"],
   ProcessNames: ["Процесс", "Process"],
   rules: ["Правила", "Rules"],
+  pickProcess: ["Выбрать процесс", "Pick process"],
+  processSearch: ["Поиск по имени (.exe)", "Search by process (.exe)"],
+  openApps: ["Открытые приложения", "Open apps"],
+  backgroundProcesses: ["Фоновые процессы", "Background processes"],
+  pickExe: ["Выбрать .exe…", "Choose .exe…"],
+  processCount: ["Выбрано в слое", "Selected in layer"],
+  processesNoMatches: [
+    "Процесс не найден. Очисти поиск или выбери файл .exe вручную.",
+    "No matching process. Clear the search or choose an .exe file.",
+  ],
+  clearSearch: ["Очистить поиск", "Clear search"],
+  processesEmpty: [
+    "Нет запущенных приложений. Нажми «Выбрать .exe…» или введи имя вручную в правилах слоя.",
+    "No apps are running. Choose an .exe file or enter its name in the layer rules.",
+  ],
+  processesError: [
+    "Не удалось загрузить список процессов.",
+    "Couldn’t load running processes.",
+  ],
+  invalidExe: [
+    "Выбери файл приложения с расширением .exe.",
+    "Choose an application file ending in .exe.",
+  ],
+  exeError: [
+    "Не удалось открыть файл. Повтори выбор или введи имя вручную.",
+    "Couldn’t open the file. Try again or enter the name manually.",
+  ],
+  processDone: ["Готово", "Done"],
   ruleInput: [
     "Домены, сети и приложения (.exe)",
     "Domains, networks and apps (.exe)",

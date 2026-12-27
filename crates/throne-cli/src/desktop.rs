@@ -477,10 +477,22 @@ unsafe fn apply_tray_icon(hwnd: HWND, snap: &TraySnapshot, add: bool) -> bool {
     ok
 }
 
+#[cfg(test)]
 fn ui_asset(path: &str, out_dir: &Path) -> Response<Cow<'static, [u8]>> {
+    ui_asset_with_service(path, out_dir, None)
+}
+
+fn ui_asset_with_service(
+    path: &str,
+    out_dir: &Path,
+    service: Option<&AppService>,
+) -> Response<Cow<'static, [u8]>> {
     let nosniff = HeaderName::from_static("x-content-type-options");
     let cache_control = HeaderName::from_static("cache-control");
-    let clean_path = path.split('?').next().unwrap_or(path);
+    let (clean_path, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
     match clean_path {
         "/" | "/index.html" => Response::builder()
             .header(CONTENT_TYPE, "text/html; charset=utf-8")
@@ -515,6 +527,38 @@ fn ui_asset(path: &str, out_dir: &Path) -> Response<Cow<'static, [u8]>> {
                 .body(Cow::Borrowed(b"not found" as &'static [u8]))
                 .expect("404 background response"),
         },
+        "/proc-icon" => {
+            let icon_bytes = service.and_then(|svc| {
+                let raw_name = query.and_then(|q| {
+                    url::form_urlencoded::parse(q.as_bytes())
+                        .find(|(k, _)| k == "name")
+                        .map(|(_, v)| v.into_owned())
+                })?;
+                if raw_name.contains(['\\', '/']) {
+                    return None;
+                }
+                let png = svc.get_process_icon_png(&raw_name)?;
+                if png.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    Some(png)
+                } else {
+                    None
+                }
+            });
+            match icon_bytes {
+                Some(bytes) => Response::builder()
+                    .header(CONTENT_TYPE, "image/png")
+                    .header(nosniff, "nosniff")
+                    .header(cache_control, "private, max-age=300")
+                    .body(Cow::Owned(bytes))
+                    .expect("process icon response"),
+                None => Response::builder()
+                    .status(404)
+                    .header(nosniff, "nosniff")
+                    .header(cache_control, "no-store")
+                    .body(Cow::Borrowed(b"not found" as &'static [u8]))
+                    .expect("404 process icon response"),
+            }
+        }
         _ => Response::builder()
             .status(404)
             .header(nosniff, "nosniff")
@@ -1340,9 +1384,15 @@ pub fn run(minimized: bool) -> std::io::Result<()> {
 
     let ipc_proxy = proxy.clone();
     let protocol_out_dir = service.out_dir().to_path_buf();
+    let protocol_service = Arc::clone(&service);
     let builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_custom_protocol("throne".into(), move |_id, request: Request<Vec<u8>>| {
-            ui_asset(request.uri().path(), &protocol_out_dir)
+            let path_and_query = request
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .unwrap_or_else(|| request.uri().path());
+            ui_asset_with_service(path_and_query, &protocol_out_dir, Some(&protocol_service))
         })
         .with_url("throne://localhost/index.html")
         .with_devtools(cfg!(debug_assertions))
@@ -2069,5 +2119,64 @@ mod tests {
         // Hidden window or non-broadcast commands never push.
         assert!(!should_push_ui_state(true, false, false, true, true));
         assert!(!should_push_ui_state(false, true, true, true, false));
+    }
+
+    #[test]
+    fn ui_asset_serves_cached_process_icon_png_and_rejects_invalid_names() {
+        use throne_cli::app_service::encode_rgba_png;
+        use throne_core::vpn_controller::VpnController;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "throne-desktop-proc-icon-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let controller = Arc::new(VpnController::new());
+        let service = AppService::new_isolated(tmp.clone(), controller, None);
+
+        let png = encode_rgba_png(32, 32, &vec![0x77u8; 32 * 32 * 4]).unwrap();
+        service.set_process_icon_cache_entry("Discord.exe", Some(png.clone()));
+        service.set_process_icon_cache_entry("bad.exe", Some(b"<svg>xss</svg>".to_vec()));
+
+        // Valid cached PNG served case-insensitively with image/png + nosniff
+        let ok = ui_asset_with_service("/proc-icon?name=discord.exe", &tmp, Some(&service));
+        assert_eq!(ok.status(), 200);
+        assert_eq!(
+            ok.headers().get(CONTENT_TYPE).unwrap().to_str().unwrap(),
+            "image/png"
+        );
+        assert_eq!(
+            ok.headers()
+                .get("x-content-type-options")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(ok.body().as_ref(), png.as_slice());
+
+        // Non-PNG bytes rejected even if cached
+        assert_eq!(
+            ui_asset_with_service("/proc-icon?name=bad.exe", &tmp, Some(&service)).status(),
+            404
+        );
+        // Uncached, missing query, or path-traversal attempts return 404
+        assert_eq!(
+            ui_asset_with_service("/proc-icon?name=missing.exe", &tmp, Some(&service)).status(),
+            404
+        );
+        assert_eq!(
+            ui_asset_with_service("/proc-icon?name=..%5Cdiscord.exe", &tmp, Some(&service))
+                .status(),
+            404
+        );
+        assert_eq!(
+            ui_asset_with_service("/proc-icon", &tmp, Some(&service)).status(),
+            404
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

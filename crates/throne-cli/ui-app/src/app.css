@@ -1365,7 +1365,7 @@ button[aria-busy="true"] {
   gap: 10px;
 }
 .name-row label,
-.rule-field label {
+.rule-field textarea {
   flex: 1;
 }
 .field-name {
@@ -1384,6 +1384,14 @@ button[aria-busy="true"] {
 }
 .save-row {
   flex-wrap: wrap;
+}
+.rule-heading {
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: -4px;
+}
+.rule-heading > button {
+  color: var(--accent);
 }
 .rule-field textarea {
   resize: none;
@@ -2061,4 +2069,103 @@ dialog:has(.group-picker) {
 .picker-row span:last-child,
 .picker-tools strong {
   font-variant-numeric: tabular-nums;
+}
+
+dialog:has(> .modal-body > .process-picker) {
+  width: min(660px, 94vw);
+}
+.process-picker {
+  height: min(510px, calc(90dvh - 104px));
+}
+.process-tools {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.process-list {
+  flex: 1;
+  overflow: auto;
+}
+.process-list h3 {
+  margin: 4px 0 8px;
+}
+.process-list section + section {
+  margin-top: 20px;
+}
+.process-row {
+  width: 100%;
+  text-align: left;
+  padding: 5px 10px;
+  border-color: transparent;
+  gap: 12px;
+}
+.process-row:focus-visible {
+  outline-offset: -2px;
+}
+.process-row + .process-row {
+  margin-top: 6px;
+}
+.process-icon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  color: var(--muted);
+}
+.process-icon img {
+  width: 20px;
+  height: 20px;
+  object-fit: contain;
+  border-radius: 4px;
+}
+.process-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.process-check {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  border: 1px solid var(--muted);
+  display: grid;
+  place-content: center;
+}
+[aria-pressed="true"] .process-check {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--ink);
+}
+.process-count {
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--panel-raised);
+  font-variant-numeric: tabular-nums;
+}
+.process-message,
+.process-list > p {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 12px;
+  height: 100%;
+  padding-inline: 10%;
+}
+@media (max-height: 660px) {
+  .modal-body:has(> .layer-dialog) {
+    gap: 10px;
+    padding-block: 16px;
+  }
+  .layer-dialog .editor {
+    gap: 12px;
+  }
+  .layer-dialog .rules,
+  .layer-dialog .save-row {
+    padding-top: 10px;
+  }
 }

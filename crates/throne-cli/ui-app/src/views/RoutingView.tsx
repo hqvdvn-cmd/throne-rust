@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { ProcessPicker } from "../components/ProcessPicker";
+import { useId, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -194,6 +195,8 @@ function Rules({
   const t = translate(lang),
     action = actionOf(layer),
     [error, setError] = useState("");
+  const inputId = useId();
+  const processKey = `${action}ProcessNames` as const;
   const result = addRules(layer, action, input);
   function add() {
     if (result.invalid) {
@@ -220,31 +223,37 @@ function Rules({
   });
   return (
     <div className="stack rules">
+      <div className="between rule-heading">
+        <label htmlFor={inputId}>{t("ruleInput")}</label>
+        <ProcessPicker
+          lang={lang}
+          names={layer[processKey]}
+          change={(names) => update({ [processKey]: names })}
+        />
+      </div>
       <div className="rule-field">
-        <label>
-          {t("ruleInput")}
-          <textarea
-            rows={1}
-            placeholder="example.com, .example.org, 10.0.0.0/8, game.exe"
-            value={input}
-            spellCheck={false}
-            aria-invalid={!!error}
-            onChange={(e) => {
-              setInput(e.target.value);
-              setError("");
-            }}
-            onKeyDown={(e) => {
-              if (
-                e.key === "Enter" &&
-                !e.shiftKey &&
-                !e.nativeEvent.isComposing
-              ) {
-                e.preventDefault();
-                add();
-              }
-            }}
-          />
-        </label>
+        <textarea
+          id={inputId}
+          rows={1}
+          placeholder="example.com, .example.org, 10.0.0.0/8, game.exe"
+          value={input}
+          spellCheck={false}
+          aria-invalid={!!error}
+          onChange={(e) => {
+            setInput(e.target.value);
+            setError("");
+          }}
+          onKeyDown={(e) => {
+            if (
+              e.key === "Enter" &&
+              !e.shiftKey &&
+              !e.nativeEvent.isComposing
+            ) {
+              e.preventDefault();
+              add();
+            }
+          }}
+        />
         <button onClick={add} disabled={!input.trim()}>
           <Plus />
           {t("add")}

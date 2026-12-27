@@ -120,6 +120,14 @@ Expand **Subscriptions** or **My groups** directly in the left rail (available i
   <img src="./docs/screenshots/servers-en-dark.png" width="100%" alt="Servers screen with expandable Subscriptions and My groups rail and custom right-click menu">
 </p>
 
+### Routing Layers and Process Picker
+
+Each routing layer targets a single action (`Via VPN`, `Direct`, or `Block`). Instead of typing executable names manually, open **Pick process** inside any layer to multi-select running Windows apps (grouped into open apps and background processes with their native `.exe` icons) or pick a non-running `.exe` through the Windows file dialog.
+
+<p align="center">
+  <img src="./docs/screenshots/process-picker-en-light.png" width="100%" alt="Process picker modal with search, Refresh, Choose .exe, native app icons, and multi-select checkboxes">
+</p>
+
 ### Themes and Custom Background Framing
 
 Switch between 6 themes (`Obsidian`, `Midnight`, `Nord`, `Mocha`, `Daylight`, `Paper`) and 6 accent colors, or load a local PNG/JPEG/WEBP background (`<= 15 MiB`, validated by magic bytes) with interactive 16:10 drag-to-pan framing, zoom (`100–250%`), blur, dimming, and panel opacity.
@@ -133,7 +141,7 @@ Switch between 6 themes (`Obsidian`, `Midnight`, `Nord`, `Mocha`, `Daylight`, `P
 ## Architecture and Safety Boundaries
 
 - **Protocols:** `VLESS`, `Hysteria2`, `Trojan`, `Shadowsocks`, `VMess`, and `TUIC` parsed with shared raw profile validation (`validate_raw_profile`), deduplicated by `config_sig` (so multi-relay subscriptions sharing entry IPs keep all servers).
-- **Multi-layer routing (`sing-box 1.14+`):** each layer targets one action (`Via VPN`, `Direct`, or `Block`) for domains, suffixes, CIDRs, and `.exe` processes. `Block` rules always run before route rules; within the same tier, higher layers win and the editor flags duplicates inline. Global LAN bypass and Direct DNS live in **Global routing**.
+- **Multi-layer routing (`sing-box 1.14+`):** each layer targets one action (`Via VPN`, `Direct`, or `Block`) for domains, suffixes, CIDRs, and `.exe` processes, with a native Windows Process Picker (`CreateToolhelp32Snapshot` + `ExtractIconExW` cached in memory and served at `/proc-icon`; window titles, full disk paths, and command-line arguments are never passed to WebView2). `Block` rules always run before route rules; within the same tier, higher layers win and the editor flags duplicates inline. Global LAN bypass and Direct DNS live in **Global routing**.
 - **LAN, Valve SDR, and Tailscale coexistence:** TUN uses interface `throne-sdr-tun` (avoiding collision with legacy Throne's `throne-tun`). When LAN bypass is active, RFC 1918 subnets plus Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`) are excluded from WinINET system proxy, excluded from TUN routes, and routed via an unpinned `direct-local` outbound so local Tailscale apps stay reachable while VPN is connected.
 - **Process and proxy lifecycle:** `sing-box.exe` runs inside a Windows `KILL_ON_JOB_CLOSE` Job Object so no orphan tunnel survives a crash. WinINET proxy settings are backed up before activation and recovered automatically on startup if the prior session terminated unexpectedly.
 - **WebView2 hardening:** embedded assets are served over `throne://localhost/` with `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`, zero inline styles/scripts, and DevTools disabled in release builds.

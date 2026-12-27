@@ -5775,3 +5775,300 @@ fn v4_candidates_cache_invalidates_on_same_len_same_mtime_edit_and_nodes_path_sw
     assert_eq!(after_switch.nodes.len(), 1);
     assert_eq!(after_switch.nodes[0].region, "DE");
 }
+
+#[test]
+fn process_picker_aggregation_validation_and_ipc_contract() {
+    use throne_cli::app_service::{
+        aggregate_running_processes, extract_valid_process_exe_name,
+        interpret_open_file_dialog_result_with_label, IpcCommand, RunningProcessEntry,
+    };
+
+    // 1. Basename extraction & strict .exe validation (strips full paths, rejects commas/specials)
+    assert_eq!(
+        extract_valid_process_exe_name(r"C:\Program Files\Steam\steamapps\deadlock.exe", false)
+            .unwrap(),
+        "deadlock.exe"
+    );
+    assert_eq!(
+        extract_valid_process_exe_name(
+            r"C:\Apps\YandexMusic\Яндекс Музыка.exe",
+            true
+        )
+        .unwrap(),
+        "Яндекс Музыка.exe"
+    );
+    assert_eq!(
+        extract_valid_process_exe_name("/opt/games/CS2.EXE", false).unwrap(),
+        "CS2.EXE"
+    );
+    assert!(extract_valid_process_exe_name("System", false).is_err());
+    assert!(extract_valid_process_exe_name(".exe", false).is_err());
+    assert!(extract_valid_process_exe_name("readme.txt", false).is_err());
+    assert!(extract_valid_process_exe_name("bad\nname.exe", false).is_err());
+    assert!(extract_valid_process_exe_name("bad*name.exe", false).is_err());
+    assert!(extract_valid_process_exe_name("example.org,game.exe", false).is_err());
+
+    // 2. Dialog error prefix supports EN and RU without mixed-language output or background wording
+    let dlg_err = interpret_open_file_dialog_result_with_label(
+        0,
+        0x3003,
+        &[0u16; 16],
+        "Executable file dialog failed",
+    )
+    .unwrap_err();
+    assert_eq!(dlg_err.code, "IO_ERROR");
+    assert!(dlg_err.message.contains("Executable file dialog failed"));
+    assert!(!dlg_err.message.contains("Background image"));
+
+    let dlg_err_ru = interpret_open_file_dialog_result_with_label(
+        0,
+        0x3003,
+        &[0u16; 16],
+        "Не удалось открыть диалог выбора приложения",
+    )
+    .unwrap_err();
+    assert_eq!(dlg_err_ru.code, "IO_ERROR");
+    assert!(dlg_err_ru
+        .message
+        .starts_with("Не удалось открыть диалог выбора приложения ("));
+    assert!(!dlg_err_ru.message.contains("failed"));
+
+    // 3. Deduplication, filtering (including commas), and visible-window-first deterministic ordering
+    let aggregated = aggregate_running_processes(&[
+        ("System".to_string(), false),
+        ("example.org,game.exe".to_string(), true),
+        ("svchost.exe".to_string(), false),
+        ("svchost.exe".to_string(), false),
+        ("steamwebhelper.exe".to_string(), false),
+        ("Discord.exe".to_string(), false),
+        ("discord.exe".to_string(), true),
+        ("Яндекс Музыка.exe".to_string(), true),
+        ("cs2.exe".to_string(), true),
+    ]);
+    assert_eq!(
+        aggregated,
+        vec![
+            RunningProcessEntry {
+                name: "cs2.exe".to_string(),
+                has_window: true,
+                instance_count: 1,
+                has_icon: false,
+            },
+            RunningProcessEntry {
+                name: "Discord.exe".to_string(),
+                has_window: true,
+                instance_count: 2,
+                has_icon: false,
+            },
+            RunningProcessEntry {
+                name: "Яндекс Музыка.exe".to_string(),
+                has_window: true,
+                instance_count: 1,
+                has_icon: false,
+            },
+            RunningProcessEntry {
+                name: "steamwebhelper.exe".to_string(),
+                has_window: false,
+                instance_count: 1,
+                has_icon: false,
+            },
+            RunningProcessEntry {
+                name: "svchost.exe".to_string(),
+                has_window: false,
+                instance_count: 2,
+                has_icon: false,
+            },
+        ]
+    );
+
+    // 3b. Pure-Rust RGBA PNG encoder (single-block & multi-block zlib), black legacy silhouette,
+    //     and eviction-safe process icon cache
+    let rgba = vec![0x55u8; 32 * 32 * 4];
+    let png = throne_cli::app_service::encode_rgba_png(32, 32, &rgba).expect("valid 32x32 PNG");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(&png[12..16], b"IHDR");
+    assert_eq!(u32::from_be_bytes([png[16], png[17], png[18], png[19]]), 32);
+    assert_eq!(u32::from_be_bytes([png[20], png[21], png[22], png[23]]), 32);
+    assert!(png.ends_with(b"IEND\xae\x42\x60\x82"));
+    assert!(throne_cli::app_service::encode_rgba_png(0, 32, &[]).is_none());
+
+    // Multi-block zlib (>65535 raw bytes: 128x128x4 + 128 = 65664) — decode IDAT & verify exact pixels + Adler-32
+    let mut big_rgba = vec![0u8; 128 * 128 * 4];
+    for (i, b) in big_rgba.iter_mut().enumerate() {
+        *b = ((i * 31 + 17) & 0xFF) as u8;
+    }
+    let big_png = throne_cli::app_service::encode_rgba_png(128, 128, &big_rgba)
+        .expect("valid 128x128 multi-block PNG");
+    assert!(big_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(big_png.ends_with(b"IEND\xae\x42\x60\x82"));
+    // Parse IDAT chunk (starts after 8-byte sig + 25-byte IHDR chunk = offset 33)
+    let idat_len = u32::from_be_bytes(big_png[33..37].try_into().unwrap()) as usize;
+    assert_eq!(&big_png[37..41], b"IDAT");
+    let zlib = &big_png[41..41 + idat_len];
+    assert_eq!(&zlib[0..2], &[0x78, 0x01]);
+    let mut pos = 2usize;
+    let mut decoded_raw = Vec::new();
+    let mut block_count = 0usize;
+    loop {
+        let bfinal = zlib[pos];
+        assert!(bfinal == 0x00 || bfinal == 0x01);
+        let blen = u16::from_le_bytes([zlib[pos + 1], zlib[pos + 2]]) as usize;
+        let bnlen = u16::from_le_bytes([zlib[pos + 3], zlib[pos + 4]]) as usize;
+        assert_eq!(blen ^ bnlen, 0xFFFF);
+        pos += 5;
+        decoded_raw.extend_from_slice(&zlib[pos..pos + blen]);
+        pos += blen;
+        block_count += 1;
+        if bfinal == 0x01 {
+            break;
+        }
+    }
+    assert_eq!(block_count, 2, "128x128 RGBA must span two stored DEFLATE blocks");
+    let stored_adler = u32::from_be_bytes(zlib[pos..pos + 4].try_into().unwrap());
+    assert_eq!(pos + 4, zlib.len());
+    let (mut s1, mut s2) = (1u32, 0u32);
+    for &b in &decoded_raw {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    assert_eq!((s2 << 16) | s1, stored_adler);
+    // Verify scanlines match original pixels byte-for-byte
+    assert_eq!(decoded_raw.len(), 128 * (1 + 128 * 4));
+    for y in 0..128usize {
+        let row = &decoded_raw[y * (1 + 128 * 4)..(y + 1) * (1 + 128 * 4)];
+        assert_eq!(row[0], 0);
+        assert_eq!(&row[1..], &big_rgba[y * 128 * 4..(y + 1) * 128 * 4]);
+    }
+
+    // Legacy pure-black silhouette (all-zero BGRA + opaque black pixel in DI_MASK)
+    let black_bgra = vec![0u8; 2 * 4];
+    let mask_dib = vec![0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x00]; // px0 opaque, px1 transparent
+    let converted = throne_cli::app_service::convert_icon_dib_to_rgba(&black_bgra, Some(&mask_dib))
+        .expect("black silhouette must survive mask conversion");
+    assert_eq!(converted, vec![0, 0, 0, 255, 0, 0, 0, 0]);
+    // Fully transparent mask -> None
+    let empty_mask = vec![0xFFu8; 2 * 4];
+    assert!(throne_cli::app_service::convert_icon_dib_to_rgba(&black_bgra, Some(&empty_mask)).is_none());
+
+    // 4. Both IPC commands parse cleanly and run in background (off UI thread)
+    let env_list = parse_ipc_envelope(r#"{"id":"p1","cmd":"listRunningProcesses"}"#).unwrap();
+    assert!(matches!(env_list.command, IpcCommand::ListRunningProcesses));
+    assert!(env_list.command.runs_in_background());
+
+    let env_pick = parse_ipc_envelope(r#"{"id":"p2","cmd":"pickProcessExecutable"}"#).unwrap();
+    assert!(matches!(env_pick.command, IpcCommand::PickProcessExecutable));
+    assert!(env_pick.command.runs_in_background());
+
+    // 5. Hermetic AppService execution with overrides (never touches live host OS dialogs)
+    let tmp = TempDir::new("process-picker-ipc");
+    let (service, _, _) = make_service(tmp.path(), false);
+    // Default isolated behavior: empty list & cancelled dialog
+    let empty_res = service.execute_command(env_list);
+    assert!(empty_res.reply.ok);
+    assert_eq!(empty_res.reply.payload.unwrap()["processes"], serde_json::json!([]));
+    assert!(!empty_res.effects.broadcast_state);
+
+    let cancel_res = service.execute_command(env_pick);
+    assert!(cancel_res.reply.ok);
+    let cancel_payload = cancel_res.reply.payload.unwrap();
+    assert_eq!(cancel_payload["cancelled"], serde_json::json!(true));
+    assert!(cancel_payload["name"].is_null());
+
+    // Populated overrides — verify serialized IPC contains NO windowTitle field
+    service.set_running_processes_override(Some(aggregated.clone()));
+    let list_res = service.execute_command(
+        parse_ipc_envelope(r#"{"id":"p3","cmd":"listRunningProcesses"}"#).unwrap(),
+    );
+    assert!(list_res.reply.ok);
+    let list_payload = list_res.reply.payload.unwrap();
+    let serialized = serde_json::to_string(&list_payload).unwrap();
+    assert!(!serialized.contains("windowTitle"));
+    assert_eq!(list_payload["processes"].as_array().unwrap().len(), 5);
+    assert_eq!(list_payload["processes"][0]["name"], "cs2.exe");
+    assert_eq!(list_payload["processes"][0]["hasWindow"], true);
+    assert_eq!(list_payload["processes"][0]["instanceCount"], 1);
+
+    // Picked full path returns ONLY the sanitized basename (no local directory leak!) + hasIcon
+    // Also verify pinned snapshot keys are preserved across 512-entry cache saturation via setter
+    let pinned: std::collections::HashSet<String> =
+        ["cs2.exe", "discord.exe"].into_iter().map(String::from).collect();
+    service.set_pinned_process_icon_keys(pinned);
+    service.set_process_icon_cache_entry("cs2.exe", Some(png.clone()));
+    service.set_process_icon_cache_entry("discord.exe", Some(png.clone()));
+    for i in 0..520u32 {
+        service.set_process_icon_cache_entry(&format!("filler_{i}.exe"), Some(png.clone()));
+    }
+    service.set_process_icon_cache_entry("deadlock.exe", Some(png.clone()));
+    assert_eq!(service.get_process_icon_png("cs2.exe"), Some(png.clone()));
+    assert_eq!(service.get_process_icon_png("discord.exe"), Some(png.clone()));
+    assert_eq!(service.get_process_icon_png("DEADLOCK.EXE"), Some(png.clone()));
+    // Failed icon extraction in pickProcessExecutable must NEVER clobber an already-cached PNG
+    assert!(service.cache_picked_process_icon("deadlock.exe", None));
+    assert_eq!(service.get_process_icon_png("deadlock.exe"), Some(png.clone()));
+
+    // Deterministic interleaving test: Refresh A captures cached icon X in Phase 1,
+    // Refresh B rotates pinned_keys and saturates cache (evicting X),
+    // Refresh A calls publish_snapshot -> X is atomically restored and matches has_icon == true!
+    let mut shared_cache = throne_cli::app_service::ProcessIconCache::default();
+    shared_cache.insert_preserving("app_x.exe".to_string(), Some(png.clone()), None, false);
+    // Refresh A Phase 1 captures app_x.exe locally
+    let a_hit = shared_cache.entries.get("app_x.exe").cloned().flatten();
+    assert!(a_hit.is_some());
+    // Refresh B pins 511 other keys and inserts a 512th key -> app_x.exe is the sole unpinned key
+    // and is deterministically evicted!
+    let mut b_pinned = std::collections::HashSet::new();
+    for i in 0..511u32 {
+        let k = format!("b_fill_{i}.exe");
+        b_pinned.insert(k.clone());
+        shared_cache.insert_preserving(k, Some(png.clone()), None, false);
+    }
+    shared_cache.set_pinned_keys(b_pinned);
+    shared_cache.insert_preserving("b_trigger.exe".to_string(), Some(png.clone()), None, false);
+    assert!(!shared_cache.entries.contains_key("app_x.exe"));
+    // Refresh A Phase 2 atomically publishes its whole snapshot (cached hit + newly extracted)
+    let mut a_items = vec![
+        RunningProcessEntry {
+            name: "app_x.exe".to_string(),
+            has_window: true,
+            instance_count: 1,
+            has_icon: false,
+        },
+        RunningProcessEntry {
+            name: "app_y.exe".to_string(),
+            has_window: false,
+            instance_count: 1,
+            has_icon: false,
+        },
+    ];
+    shared_cache.publish_snapshot(
+        &mut a_items,
+        vec![
+            (0, "app_x.exe".to_string(), a_hit),
+            (1, "app_y.exe".to_string(), Some(png.clone())),
+        ],
+    );
+    assert!(a_items[0].has_icon && a_items[1].has_icon);
+    assert_eq!(shared_cache.entries.get("app_x.exe").and_then(|o| o.as_ref()), Some(&png));
+    assert_eq!(shared_cache.entries.get("app_y.exe").and_then(|o| o.as_ref()), Some(&png));
+    service.set_picked_executable_override(Some(Some(
+        r"D:\Games\SecretUser\Deadlock\deadlock.exe".to_string(),
+    )));
+    let pick_ok = service.execute_command(
+        parse_ipc_envelope(r#"{"id":"p4","cmd":"pickProcessExecutable"}"#).unwrap(),
+    );
+    assert!(pick_ok.reply.ok);
+    let pick_payload = pick_ok.reply.payload.unwrap();
+    assert_eq!(pick_payload["cancelled"], false);
+    assert_eq!(pick_payload["name"], "deadlock.exe");
+    assert_eq!(pick_payload["hasIcon"], true);
+
+    // Picking a non-.exe or comma-bearing filename fails with INVALID_ARGUMENT
+    for bad in [r"C:\Temp\notes.txt", r"C:\Temp\example.org,game.exe"] {
+        service.set_picked_executable_override(Some(Some(bad.to_string())));
+        let pick_bad = service.execute_command(
+            parse_ipc_envelope(r#"{"id":"p5","cmd":"pickProcessExecutable"}"#).unwrap(),
+        );
+        assert!(!pick_bad.reply.ok);
+        assert_eq!(pick_bad.reply.code.as_deref(), Some("INVALID_ARGUMENT"));
+    }
+}

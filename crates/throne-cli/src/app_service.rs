@@ -544,6 +544,8 @@ pub enum IpcCommand {
         id: String,
         enabled: bool,
     },
+    ListRunningProcesses,
+    PickProcessExecutable,
 }
 
 impl IpcCommand {
@@ -571,6 +573,8 @@ impl IpcCommand {
                 | IpcCommand::PickBackgroundImage
                 | IpcCommand::RunDoctor
                 | IpcCommand::FetchConnections
+                | IpcCommand::ListRunningProcesses
+                | IpcCommand::PickProcessExecutable
                 | IpcCommand::RelaunchElevated
         )
     }
@@ -1084,6 +1088,8 @@ pub fn parse_ipc_envelope(raw: &str) -> std::result::Result<IpcEnvelope, (String
                 enabled: p.enabled,
             }
         }
+        "listRunningProcesses" => IpcCommand::ListRunningProcesses,
+        "pickProcessExecutable" => IpcCommand::PickProcessExecutable,
         other => {
             return Err((
                 id,
@@ -1389,6 +1395,97 @@ pub struct AppService {
     /// lifecycle transition while keeping UI-thread `reserve_vpn_op_gen()` non-blocking.
     vpn_lifecycle_lock: Mutex<()>,
     clipboard_override: Mutex<Option<String>>,
+    running_processes_override: Mutex<Option<Vec<RunningProcessEntry>>>,
+    picked_executable_override: Mutex<Option<Option<String>>>,
+    process_icon_cache: Mutex<ProcessIconCache>,
+}
+
+/// In-memory bounded PNG cache for process icons together with the currently active snapshot's
+/// pinned keys (`<= MAX_RUNNING_PROCESSES = 400 < MAX_PROCESS_ICON_CACHE = 512`) so neither
+/// `pickProcessExecutable` nor concurrent refreshes can evict a process whose `hasIcon` is `true`.
+#[derive(Debug, Default)]
+pub struct ProcessIconCache {
+    pub entries: HashMap<String, Option<Vec<u8>>>,
+    pub pinned_keys: std::collections::HashSet<String>,
+}
+
+impl ProcessIconCache {
+    pub fn set_pinned_keys(&mut self, keys: std::collections::HashSet<String>) {
+        self.pinned_keys = keys;
+    }
+
+    /// Insert into the bounded icon cache while preserving `pinned_keys` and `extra_keep`.
+    /// When `preserve_existing_some` is true, a `None` insertion never overwrites an existing `Some(png)`.
+    pub fn insert_preserving(
+        &mut self,
+        key: String,
+        png: Option<Vec<u8>>,
+        extra_keep: Option<&std::collections::HashSet<String>>,
+        preserve_existing_some: bool,
+    ) -> bool {
+        if preserve_existing_some && png.is_none() {
+            if let Some(Some(_)) = self.entries.get(&key) {
+                return true;
+            }
+        }
+        if self.entries.len() >= MAX_PROCESS_ICON_CACHE && !self.entries.contains_key(&key) {
+            // 1. Prefer evicting entries outside both pinned_keys and extra_keep.
+            let victim = self
+                .entries
+                .keys()
+                .find(|k| {
+                    !self.pinned_keys.contains(*k)
+                        && extra_keep.map_or(true, |ek| !ek.contains(*k))
+                })
+                .cloned()
+                // 2. Fallback (e.g. concurrent refresh union > 512): evict something not in extra_keep.
+                .or_else(|| {
+                    self.entries
+                        .keys()
+                        .find(|k| extra_keep.map_or(true, |ek| !ek.contains(*k)))
+                        .cloned()
+                });
+            if let Some(v) = victim {
+                self.entries.remove(&v);
+            }
+        }
+        let has_icon = png.is_some();
+        self.entries.insert(key, png);
+        has_icon
+    }
+
+    /// Atomically pin `active_keys` and publish all icon entries for the snapshot (both Phase-1
+    /// cached hits retained locally and Phase-2 newly extracted icons), guaranteeing that every
+    /// item marked `has_icon = true` is present in `entries` even if another concurrent refresh
+    /// rotated `pinned_keys` between Phase 1 and Phase 2.
+    pub fn publish_snapshot(
+        &mut self,
+        items: &mut [RunningProcessEntry],
+        snapshot_icons: Vec<(usize, String, Option<Vec<u8>>)>,
+    ) {
+        let active_keys: std::collections::HashSet<String> =
+            items.iter().map(|i| i.name.to_lowercase()).collect();
+        self.set_pinned_keys(active_keys.clone());
+        for (idx, key, png) in snapshot_icons {
+            let has_icon = self.insert_preserving(key, png, Some(&active_keys), true);
+            if let Some(item) = items.get_mut(idx) {
+                item.has_icon = has_icon;
+            }
+        }
+    }
+}
+
+/// Deduplicated running application/process entry exposed to the Routing Layer process picker.
+/// Intentionally omits window titles, full disk paths, and command-line arguments to prevent
+/// leaking private URLs, document paths, or secrets into the WebView.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningProcessEntry {
+    pub name: String,
+    pub has_window: bool,
+    pub instance_count: u32,
+    #[serde(default)]
+    pub has_icon: bool,
 }
 
 impl AppService {
@@ -1422,6 +1519,9 @@ impl AppService {
             vpn_op_commit_lock: Mutex::new(()),
             vpn_lifecycle_lock: Mutex::new(()),
             clipboard_override: Mutex::new(None),
+            running_processes_override: Mutex::new(None),
+            picked_executable_override: Mutex::new(None),
+            process_icon_cache: Mutex::new(ProcessIconCache::default()),
         }
     }
 
@@ -1461,6 +1561,9 @@ impl AppService {
             vpn_op_commit_lock: Mutex::new(()),
             vpn_lifecycle_lock: Mutex::new(()),
             clipboard_override: Mutex::new(None),
+            running_processes_override: Mutex::new(None),
+            picked_executable_override: Mutex::new(None),
+            process_icon_cache: Mutex::new(ProcessIconCache::default()),
         }
     }
 
@@ -1473,6 +1576,54 @@ impl AppService {
     /// Override clipboard content in isolated tests so tests never read or modify the host clipboard.
     pub fn set_clipboard_override(&self, text: Option<String>) {
         *self.clipboard_override.lock().unwrap() = text;
+    }
+
+    /// Override running process list in isolated tests so tests never depend on host processes.
+    pub fn set_running_processes_override(&self, list: Option<Vec<RunningProcessEntry>>) {
+        *self.running_processes_override.lock().unwrap() = list;
+    }
+
+    /// Override `.exe` file dialog selection in isolated tests (`Some(Some(path))` = picked,
+    /// `Some(None)` = cancelled, `None` = clear override).
+    pub fn set_picked_executable_override(&self, picked: Option<Option<String>>) {
+        *self.picked_executable_override.lock().unwrap() = picked;
+    }
+
+    /// Retrieve cached 32x32 PNG icon bytes for a validated `.exe` process name (case-insensitive).
+    pub fn get_process_icon_png(&self, process_name: &str) -> Option<Vec<u8>> {
+        let valid = extract_valid_process_exe_name(process_name, false).ok()?;
+        let key = valid.to_lowercase();
+        let cache = self.process_icon_cache.lock().unwrap();
+        cache.entries.get(&key).and_then(|v| v.clone())
+    }
+
+    /// Pin active snapshot keys so subsequent single insertions (e.g. from `pickProcessExecutable`)
+    /// never evict any active `hasIcon: true` process.
+    pub fn set_pinned_process_icon_keys(&self, keys: std::collections::HashSet<String>) {
+        let mut cache = self.process_icon_cache.lock().unwrap();
+        cache.set_pinned_keys(keys);
+    }
+
+    /// Insert or clear a cached process icon entry (also used by hermetic tests).
+    /// Preserves all currently pinned snapshot keys stored under the same mutex.
+    pub fn set_process_icon_cache_entry(&self, process_name: &str, png: Option<Vec<u8>>) {
+        let Ok(valid) = extract_valid_process_exe_name(process_name, false) else {
+            return;
+        };
+        let key = valid.to_lowercase();
+        let mut cache = self.process_icon_cache.lock().unwrap();
+        let _ = cache.insert_preserving(key, png, None, false);
+    }
+
+    /// Cache an icon extracted from `pickProcessExecutable` without overwriting an already-cached
+    /// valid PNG with `None`. Returns whether a valid icon is cached after the update.
+    pub fn cache_picked_process_icon(&self, process_name: &str, png: Option<Vec<u8>>) -> bool {
+        let Ok(valid) = extract_valid_process_exe_name(process_name, false) else {
+            return false;
+        };
+        let key = valid.to_lowercase();
+        let mut cache = self.process_icon_cache.lock().unwrap();
+        cache.insert_preserving(key, png, None, true)
     }
 
     /// Returns `true` if at least one valid proxy candidate is currently available.
@@ -3283,6 +3434,33 @@ impl AppService {
                         refresh_tray: false,
                         broadcast_state: true,
                     },
+                },
+                Err(e) => CommandOutcome {
+                    reply: IpcReply::err(id, e),
+                    effects: CommandEffects::default(),
+                },
+            },
+            IpcCommand::ListRunningProcesses => match self.list_running_processes() {
+                Ok(processes) => CommandOutcome {
+                    reply: IpcReply::ok(id, json!({ "processes": processes })),
+                    effects: CommandEffects::default(),
+                },
+                Err(e) => CommandOutcome {
+                    reply: IpcReply::err(id, e),
+                    effects: CommandEffects::default(),
+                },
+            },
+            IpcCommand::PickProcessExecutable => match self.pick_process_executable() {
+                Ok((cancelled, name, has_icon)) => CommandOutcome {
+                    reply: IpcReply::ok(
+                        id,
+                        json!({
+                            "cancelled": cancelled,
+                            "name": name,
+                            "hasIcon": has_icon,
+                        }),
+                    ),
+                    effects: CommandEffects::default(),
                 },
                 Err(e) => CommandOutcome {
                     reply: IpcReply::err(id, e),
@@ -5681,6 +5859,64 @@ impl AppService {
         }
     }
 
+    /// List currently running `.exe` processes on the host (deduplicated, sorted with visible-window
+    /// applications first, without local filesystem paths or command-line arguments).
+    pub fn list_running_processes(
+        &self,
+    ) -> std::result::Result<Vec<RunningProcessEntry>, ServiceError> {
+        if let Some(ref override_list) = *self.running_processes_override.lock().unwrap() {
+            return Ok(override_list.clone());
+        }
+        if self.isolated {
+            return Ok(Vec::new());
+        }
+        #[cfg(windows)]
+        {
+            list_running_processes_windows(&self.process_icon_cache)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Open a native `.exe` file dialog and return ONLY the validated executable file name
+    /// (e.g. `game.exe`) plus whether an application icon was cached, never leaking full disk paths.
+    pub fn pick_process_executable(
+        &self,
+    ) -> std::result::Result<(bool, Option<String>, bool), ServiceError> {
+        let is_ru = self.is_russian();
+        if let Some(ref override_pick) = *self.picked_executable_override.lock().unwrap() {
+            return match override_pick {
+                Some(raw_path) => {
+                    let name = extract_valid_process_exe_name(raw_path, is_ru)?;
+                    let has_icon = self.get_process_icon_png(&name).is_some();
+                    Ok((false, Some(name), has_icon))
+                }
+                None => Ok((true, None, false)),
+            };
+        }
+        if self.isolated {
+            return Ok((true, None, false));
+        }
+        #[cfg(windows)]
+        {
+            match pick_process_executable_windows(is_ru)? {
+                Some(raw_path) => {
+                    let name = extract_valid_process_exe_name(&raw_path, is_ru)?;
+                    let icon_png = extract_exe_icon_png_windows(Path::new(&raw_path));
+                    let has_icon = self.cache_picked_process_icon(&name, icon_png);
+                    Ok((false, Some(name), has_icon))
+                }
+                None => Ok((true, None, false)),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Ok((true, None, false))
+        }
+    }
+
     pub fn clear_background_image(&self) -> std::result::Result<AppStatePayload, ServiceError> {
         let _bg_guard = self.background_lock.lock().unwrap();
         let bg_dir = self.out_dir.join("backgrounds");
@@ -6026,10 +6262,11 @@ pub fn load_active_background_image(out_dir: &Path) -> Option<(Vec<u8>, &'static
 ///
 /// Returns `Ok(None)` ONLY when the user cancelled (`ok == 0 && comm_dlg_error == 0`).
 /// Any non-zero `comm_dlg_error` is propagated as an `IO_ERROR` rather than disguised as cancel.
-pub fn interpret_open_file_dialog_result(
+pub fn interpret_open_file_dialog_result_with_label(
     ok: i32,
     comm_dlg_error: u32,
     file_buf: &[u16],
+    dialog_failed_prefix: &str,
 ) -> std::result::Result<Option<String>, ServiceError> {
     if ok == 0 {
         if comm_dlg_error == 0 {
@@ -6037,9 +6274,7 @@ pub fn interpret_open_file_dialog_result(
         }
         return Err(ServiceError::new(
             "IO_ERROR",
-            format!(
-                "Background image file dialog failed (CommDlgExtendedError=0x{comm_dlg_error:04X})."
-            ),
+            format!("{dialog_failed_prefix} (CommDlgExtendedError=0x{comm_dlg_error:04X})."),
         ));
     }
     let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
@@ -6050,6 +6285,19 @@ pub fn interpret_open_file_dialog_result(
     } else {
         Ok(Some(trimmed.to_string()))
     }
+}
+
+pub fn interpret_open_file_dialog_result(
+    ok: i32,
+    comm_dlg_error: u32,
+    file_buf: &[u16],
+) -> std::result::Result<Option<String>, ServiceError> {
+    interpret_open_file_dialog_result_with_label(
+        ok,
+        comm_dlg_error,
+        file_buf,
+        "Background image file dialog failed",
+    )
 }
 
 #[cfg(windows)]
@@ -6083,6 +6331,643 @@ fn pick_background_image_windows() -> std::result::Result<Option<String>, Servic
         0
     };
     interpret_open_file_dialog_result(ok, comm_dlg_error, &file_buf)
+}
+
+const MAX_RUNNING_PROCESSES: usize = 400;
+const MAX_PROCESS_NAME_CHARS: usize = 128;
+const MAX_PROCESS_ICON_CACHE: usize = 512;
+const PROCESS_ICON_SIZE: u32 = 32;
+
+/// Convert a 32-bit top-down BGRA DIB buffer (plus optional `DI_MASK` DIB buffer for legacy
+/// non-alpha icons, including pure-black silhouettes) into straight 32-bit RGBA pixels.
+/// Returns `None` if no opaque/visible pixel remains.
+pub fn convert_icon_dib_to_rgba(bgra: &[u8], mask_dib: Option<&[u8]>) -> Option<Vec<u8>> {
+    if bgra.is_empty() || !bgra.len().is_multiple_of(4) {
+        return None;
+    }
+    let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+    let mut rgba = vec![0u8; bgra.len()];
+    if has_alpha {
+        for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+            let a = src[3];
+            if a == 0 {
+                dst.copy_from_slice(&[0, 0, 0, 0]);
+            } else if a == 255 {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            } else {
+                // DrawIconEx writes premultiplied RGB onto zeroed DIB; unpremultiply for straight RGBA PNG.
+                let a_u32 = a as u32;
+                dst[0] = (((src[2] as u32) * 255 + a_u32 / 2) / a_u32).min(255) as u8;
+                dst[1] = (((src[1] as u32) * 255 + a_u32 / 2) / a_u32).min(255) as u8;
+                dst[2] = (((src[0] as u32) * 255 + a_u32 / 2) / a_u32).min(255) as u8;
+                dst[3] = a;
+            }
+        }
+    } else {
+        // Legacy non-alpha icon (including all-black silhouettes): derive opacity from DI_MASK.
+        let valid_mask = mask_dib.filter(|m| m.len() == bgra.len());
+        for (i, (src, dst)) in bgra
+            .chunks_exact(4)
+            .zip(rgba.chunks_exact_mut(4))
+            .enumerate()
+        {
+            let opaque = match valid_mask {
+                Some(m) => m[i * 4] == 0,
+                None => src[0] != 0 || src[1] != 0 || src[2] != 0,
+            };
+            if opaque {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
+        }
+    }
+
+    if rgba.chunks_exact(4).any(|px| px[3] != 0) {
+        Some(rgba)
+    } else {
+        None
+    }
+}
+
+/// Encode a 32-bit RGBA pixel buffer into a valid, self-contained PNG image using uncompressed
+/// zlib stored blocks (zero external dependencies, fast for small 32x32 application icons).
+pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || width > 256 || height > 256 {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if rgba.len() != expected {
+        return None;
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in bytes {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn push_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let stride = (width as usize) * 4;
+    let mut raw = Vec::with_capacity((stride + 1) * (height as usize));
+    for y in 0..(height as usize) {
+        raw.push(0); // Filter type 0 (None)
+        raw.extend_from_slice(&rgba[y * stride..(y + 1) * stride]);
+    }
+
+    // Zlib stream: CMF=0x78 (deflate, 32K window), FLG=0x01 (no dict, FCHECK valid: 0x7801 % 31 == 0)
+    let mut zlib = Vec::with_capacity(raw.len() + 32);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let chunk_len = (raw.len() - offset).min(65535);
+        let is_last = offset + chunk_len == raw.len();
+        zlib.push(if is_last { 0x01 } else { 0x00 });
+        let len_u16 = chunk_len as u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+        offset += chunk_len;
+    }
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in &raw {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    let adler32 = (s2 << 16) | s1;
+    zlib.extend_from_slice(&adler32.to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // color type RGBA
+    ihdr[10] = 0; // compression
+    ihdr[11] = 0; // filter
+    ihdr[12] = 0; // interlace
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    Some(png)
+}
+
+/// Extract and validate an `.exe` process name from either a bare filename or a full filesystem path.
+/// Only the basename (e.g. `deadlock.exe`, `Яндекс Музыка.exe`) is returned so local paths are
+/// never exposed to the UI or stored in `routing.config.json`.
+/// Commas are rejected so a selected filename can never split into multiple rules if passed through
+/// comma-delimited rule parsers.
+pub fn extract_valid_process_exe_name(
+    raw_path_or_name: &str,
+    is_russian: bool,
+) -> std::result::Result<String, ServiceError> {
+    let trimmed = raw_path_or_name.trim();
+    let basename = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let invalid = || {
+        ServiceError::new(
+            "INVALID_ARGUMENT",
+            if is_russian {
+                "Выберите исполняемый файл с расширением .exe (без запятых и спецсимволов)."
+            } else {
+                "Select a valid executable file ending with .exe (without commas or special characters)."
+            },
+        )
+    };
+    if basename.is_empty()
+        || basename.chars().count() > MAX_PROCESS_NAME_CHARS
+        || basename.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    ',' | '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                )
+        })
+    {
+        return Err(invalid());
+    }
+    let lower = basename.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").ok_or_else(invalid)?;
+    if stem.trim().is_empty() || stem.trim_matches('.').is_empty() {
+        return Err(invalid());
+    }
+    Ok(basename.to_string())
+}
+
+/// Filter, deduplicate (case-insensitively), and sort raw `(exe_name, has_visible_window)` tuples.
+/// Applications with visible top-level windows come first, then background processes alphabetically.
+pub fn aggregate_running_processes(raw: &[(String, bool)]) -> Vec<RunningProcessEntry> {
+    use std::collections::BTreeMap;
+
+    struct Acc {
+        name: String,
+        has_window: bool,
+        instance_count: u32,
+    }
+
+    let mut grouped: BTreeMap<String, Acc> = BTreeMap::new();
+    for (raw_name, has_win) in raw {
+        let Ok(valid_name) = extract_valid_process_exe_name(raw_name, false) else {
+            continue;
+        };
+        let key = valid_name.to_lowercase();
+        let entry = grouped.entry(key).or_insert_with(|| Acc {
+            name: valid_name.clone(),
+            has_window: false,
+            instance_count: 0,
+        });
+        entry.instance_count = entry.instance_count.saturating_add(1);
+        if *has_win {
+            entry.has_window = true;
+        }
+    }
+
+    let mut items: Vec<RunningProcessEntry> = grouped
+        .into_values()
+        .map(|acc| RunningProcessEntry {
+            name: acc.name,
+            has_window: acc.has_window,
+            instance_count: acc.instance_count,
+            has_icon: false,
+        })
+        .collect();
+
+    items.sort_by(|a, b| {
+        b.has_window
+            .cmp(&a.has_window)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    items.truncate(MAX_RUNNING_PROCESSES);
+    items
+}
+
+#[cfg(windows)]
+fn query_process_image_path_windows(pid: u32) -> Option<PathBuf> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return None;
+    }
+    struct ProcGuard(HANDLE);
+    impl Drop for ProcGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let _guard = ProcGuard(handle);
+
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let path_str = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+    if path_str.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path_str))
+    }
+}
+
+#[cfg(windows)]
+fn hicon_to_rgba_png_windows(hicon: windows_sys::Win32::UI::WindowsAndMessaging::HICON) -> Option<Vec<u8>> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC,
+        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_MASK, DI_NORMAL};
+
+    const HGDI_ERROR_PTR: *mut std::ffi::c_void = (-1isize) as *mut std::ffi::c_void;
+
+    if hicon.is_null() {
+        return None;
+    }
+
+    struct ScreenDcGuard(HDC);
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    ReleaseDC(null_mut(), self.0);
+                }
+            }
+        }
+    }
+    struct MemDcGuard(HDC);
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DeleteDC(self.0);
+                }
+            }
+        }
+    }
+    struct BitmapGuard(HBITMAP);
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DeleteObject(self.0 as _);
+                }
+            }
+        }
+    }
+
+    let size = PROCESS_ICON_SIZE as i32;
+    let pixel_count = (PROCESS_ICON_SIZE as usize) * (PROCESS_ICON_SIZE as usize);
+    let byte_len = pixel_count * 4;
+
+    let render_dib = |flags: u32, fill_byte: u8| -> Option<Vec<u8>> {
+        let screen_dc = ScreenDcGuard(unsafe { GetDC(null_mut()) });
+        if screen_dc.0.is_null() {
+            return None;
+        }
+        let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size,
+            biHeight: -size, // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+        // Declare BitmapGuard BEFORE MemDcGuard so Reverse-Order Drop ALWAYS deletes mem_dc
+        // before DeleteObject(hbmp), preventing GDI leaks even if restoring SelectObject fails.
+        let mut bits_ptr: *mut std::ffi::c_void = null_mut();
+        let hbmp = BitmapGuard(unsafe {
+            CreateDIBSection(
+                screen_dc.0,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                null_mut(),
+                0,
+            )
+        });
+        if hbmp.0.is_null() || bits_ptr.is_null() {
+            return None;
+        }
+        let mem_dc = MemDcGuard(unsafe { CreateCompatibleDC(screen_dc.0) });
+        if mem_dc.0.is_null() {
+            return None;
+        }
+
+        // Initialize raw DIB memory without holding any live &mut [u8] across GDI calls.
+        unsafe {
+            std::ptr::write_bytes(bits_ptr as *mut u8, fill_byte, byte_len);
+        }
+
+        let old_obj = unsafe { SelectObject(mem_dc.0, hbmp.0 as _) };
+        if old_obj.is_null() || old_obj == HGDI_ERROR_PTR {
+            return None;
+        }
+        let drew = unsafe { DrawIconEx(mem_dc.0, 0, 0, hicon, size, size, 0, null_mut(), flags) };
+        let flushed = unsafe { GdiFlush() };
+        let restored = unsafe { SelectObject(mem_dc.0, old_obj) };
+        if drew == 0 || flushed == 0 || restored.is_null() || restored == HGDI_ERROR_PTR {
+            return None;
+        }
+        // Only construct an immutable slice after GdiFlush() completes and bitmap is deselected.
+        let bytes = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, byte_len).to_vec() };
+        Some(bytes)
+    };
+
+    let bgra = render_dib(DI_NORMAL, 0)?;
+    let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+    let mask = if has_alpha {
+        None
+    } else {
+        render_dib(DI_MASK, 0xFF)
+    };
+    let rgba = convert_icon_dib_to_rgba(&bgra, mask.as_deref())?;
+    encode_rgba_png(PROCESS_ICON_SIZE, PROCESS_ICON_SIZE, &rgba)
+}
+
+#[cfg(windows)]
+fn extract_exe_icon_png_windows(exe_path: &Path) -> Option<Vec<u8>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::UI::Shell::ExtractIconExW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+
+    struct IconGuard(HICON);
+    impl Drop for IconGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DestroyIcon(self.0);
+                }
+            }
+        }
+    }
+
+    let wide: Vec<u16> = exe_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut large: HICON = null_mut();
+    let mut small: HICON = null_mut();
+    let count = unsafe { ExtractIconExW(wide.as_ptr(), 0, &mut large, &mut small, 1) };
+    let _large_guard = IconGuard(large);
+    let _small_guard = IconGuard(small);
+    if count == 0 || count == u32::MAX {
+        return None;
+    }
+    let chosen = if !large.is_null() { large } else { small };
+    hicon_to_rgba_png_windows(chosen)
+}
+
+#[cfg(windows)]
+fn list_running_processes_windows(
+    icon_cache: &Mutex<ProcessIconCache>,
+) -> std::result::Result<Vec<RunningProcessEntry>, ServiceError> {
+    use std::collections::HashSet;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_NO_MORE_FILES, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId, GW_OWNER,
+        IsWindowVisible,
+    };
+
+    struct SnapGuard(HANDLE);
+    impl Drop for SnapGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+        if lparam == 0 {
+            return 1;
+        }
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            if !GetWindow(hwnd, GW_OWNER).is_null() {
+                return 1;
+            }
+            // Check only that the window has a non-empty title length without ever reading
+            // or exposing the title contents (prevents leaking URLs/document paths/secrets).
+            if GetWindowTextLengthW(hwnd) <= 0 {
+                return 1;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != 0 {
+                let set = &mut *(lparam as *mut HashSet<u32>);
+                set.insert(pid);
+            }
+        }
+        1
+    }
+
+    let mut windowed_pids: HashSet<u32> = HashSet::new();
+    let enum_ok = unsafe {
+        EnumWindows(
+            Some(enum_windows_cb),
+            (&mut windowed_pids as *mut HashSet<u32>) as LPARAM,
+        )
+    };
+    if enum_ok == 0 {
+        let code = unsafe { GetLastError() };
+        return Err(ServiceError::new(
+            "IO_ERROR",
+            format!("Failed to enumerate visible Windows application windows (Win32 error {code})."),
+        ));
+    }
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        let code = unsafe { GetLastError() };
+        return Err(ServiceError::new(
+            "IO_ERROR",
+            format!("Failed to snapshot running Windows processes (Win32 error {code})."),
+        ));
+    }
+    let _guard = SnapGuard(snap);
+
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+    let mut raw: Vec<(String, bool)> = Vec::new();
+    // Map lowercase exe name -> representative PID (preferring a PID with a visible window)
+    // solely for in-process icon extraction; paths are never retained or exposed.
+    let mut pid_by_key: HashMap<String, (u32, bool)> = HashMap::new();
+    if unsafe { Process32FirstW(snap, &mut entry) } == 0 {
+        let code = unsafe { GetLastError() };
+        if code != ERROR_NO_MORE_FILES {
+            return Err(ServiceError::new(
+                "IO_ERROR",
+                format!("Failed to read first running Windows process (Win32 error {code})."),
+            ));
+        }
+    } else {
+        loop {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+            let has_window = windowed_pids.contains(&entry.th32ProcessID);
+            if let Ok(valid) = extract_valid_process_exe_name(&name, false) {
+                let key = valid.to_lowercase();
+                match pid_by_key.get(&key) {
+                    None => {
+                        pid_by_key.insert(key, (entry.th32ProcessID, has_window));
+                    }
+                    Some(&(_, prev_win)) if has_window && !prev_win => {
+                        pid_by_key.insert(key, (entry.th32ProcessID, true));
+                    }
+                    _ => {}
+                }
+            }
+            raw.push((name, has_window));
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                let code = unsafe { GetLastError() };
+                if code != ERROR_NO_MORE_FILES {
+                    return Err(ServiceError::new(
+                        "IO_ERROR",
+                        format!("Failed to enumerate running Windows processes (Win32 error {code})."),
+                    ));
+                }
+                break;
+            }
+        }
+    }
+
+    let mut items = aggregate_running_processes(&raw);
+    // Phase 1: snapshot any cached PNGs locally (so concurrent eviction cannot drop our hits)
+    // and collect missing keys to extract outside the mutex.
+    let mut snapshot_icons: Vec<(usize, String, Option<Vec<u8>>)> = Vec::with_capacity(items.len());
+    let mut missing: Vec<(usize, String)> = Vec::new();
+    {
+        let guard = icon_cache.lock().unwrap();
+        for (idx, item) in items.iter().enumerate() {
+            let key = item.name.to_lowercase();
+            if let Some(opt) = guard.entries.get(&key) {
+                snapshot_icons.push((idx, key, opt.clone()));
+            } else {
+                missing.push((idx, key));
+            }
+        }
+    }
+    // Phase 2: extract missing icons outside lock, then atomically pin + publish the whole snapshot.
+    for (idx, key) in missing {
+        let extracted = pid_by_key
+            .get(&key)
+            .and_then(|&(pid, _)| query_process_image_path_windows(pid))
+            .and_then(|path| extract_exe_icon_png_windows(&path));
+        snapshot_icons.push((idx, key, extracted));
+    }
+    {
+        let mut guard = icon_cache.lock().unwrap();
+        guard.publish_snapshot(&mut items, snapshot_icons);
+    }
+
+    Ok(items)
+}
+
+#[cfg(windows)]
+fn pick_process_executable_windows(
+    is_russian: bool,
+) -> std::result::Result<Option<String>, ServiceError> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        CommDlgExtendedError, GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let filter: Vec<u16> = if is_russian {
+        "Приложения (*.exe)\0*.exe\0Все файлы (*.*)\0*.*\0\0"
+    } else {
+        "Applications (*.exe)\0*.exe\0All Files (*.*)\0*.*\0\0"
+    }
+    .encode_utf16()
+    .collect();
+    let title: Vec<u16> = if is_russian {
+        "Выберите приложение (.exe)\0"
+    } else {
+        "Select Application (.exe)\0"
+    }
+    .encode_utf16()
+    .collect();
+    let mut file_buf = vec![0u16; 4096];
+
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = null_mut();
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    let comm_dlg_error = if ok == 0 {
+        unsafe { CommDlgExtendedError() }
+    } else {
+        0
+    };
+    let prefix = if is_russian {
+        "Не удалось открыть диалог выбора приложения"
+    } else {
+        "Executable file dialog failed"
+    };
+    interpret_open_file_dialog_result_with_label(ok, comm_dlg_error, &file_buf, prefix)
 }
 
 /// Strict GUI settings validator (`mixed_port >= 1024`, `auto_check_interval_min` in `5..=1440`,

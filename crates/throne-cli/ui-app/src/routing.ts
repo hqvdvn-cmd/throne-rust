@@ -103,7 +103,11 @@ export function addRules(layer: RoutingLayer, action: Action, input: string) {
     if (!type) return { invalid: value };
     const key: RuleKey = `${action}${type}`;
     const list = (edits[key] ??= [...layer[key]]);
-    if (!list.includes(value)) list.push(value);
+    const duplicate =
+      type === "ProcessNames"
+        ? list.some((item) => item.toLowerCase() === value.toLowerCase())
+        : list.includes(value);
+    if (!duplicate) list.push(value);
   }
   return { edits };
 }

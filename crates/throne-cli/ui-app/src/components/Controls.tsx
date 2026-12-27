@@ -76,7 +76,9 @@ export function Modal({
         ref={ref}
         aria-labelledby={id + "-title"}
         aria-describedby={description ? id + "-desc" : undefined}
-        onCancel={() => changeOpen(false)}
+        onCancel={(event) => {
+          if (event.target === event.currentTarget) changeOpen(false);
+        }}
         onClick={(e) => {
           if (e.target === e.currentTarget) changeOpen(false);
         }}

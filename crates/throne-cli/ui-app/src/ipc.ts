@@ -8,6 +8,7 @@ import type {
   Profile,
   Push,
   Routing,
+  RunningProcess,
   State,
 } from "./types";
 type Toggle = { enabled: boolean };
@@ -69,25 +70,34 @@ type Payload =
       connections?: Connection[];
       cleared?: boolean;
     };
-type Reply = {
+type ProcessReplies = {
+  listRunningProcesses: { processes: RunningProcess[] };
+  pickProcessExecutable: {
+    cancelled: boolean;
+    name: string | null;
+    hasIcon?: boolean;
+  };
+};
+type Reply<T = Payload> = {
   id: string;
   ok: boolean;
-  payload?: Payload;
+  payload?: T;
   error?: string;
   code?: string;
 };
 declare global {
   interface Window {
     ipc?: { postMessage: (message: string) => void };
-    __throneReceive?: (raw: string | Reply) => void;
+    __throneReceive?: (raw: string | Reply<unknown>) => void;
     __throneEvent?: (event: Push) => void;
   }
 }
 let serial = 0;
-const waiting = new Map<string, (reply: Reply) => void>();
+const waiting = new Map<string, (reply: Reply<unknown>) => void>();
 export function listen(onEvent: (event: Push) => void) {
   window.__throneReceive = (raw) => {
-    const reply: Reply = typeof raw === "string" ? JSON.parse(raw) : raw;
+    const reply: Reply<unknown> =
+      typeof raw === "string" ? JSON.parse(raw) : raw;
     waiting.get(reply.id)?.(reply);
   };
   window.__throneEvent = onEvent;
@@ -97,14 +107,20 @@ export function listen(onEvent: (event: Push) => void) {
     for (const [id, finish] of waiting) finish({ id, ok: false });
   };
 }
-export function request(...[cmd, payload = {}]: Args): Promise<Reply> {
+export function request<K extends keyof ProcessReplies>(
+  cmd: K,
+): Promise<Reply<ProcessReplies[K]>>;
+export function request(...args: Args): Promise<Reply>;
+export function request(
+  ...[cmd, payload = {}]: Args | [keyof ProcessReplies]
+): Promise<Reply<unknown>> {
   return new Promise((resolve) => {
     const id = "ui-" + ++serial;
     const timer = window.setTimeout(
       () => finish({ id, ok: false, code: "TIMEOUT" }),
       cmd === "getFullState" ? 10000 : 300000,
     );
-    function finish(reply: Reply) {
+    function finish(reply: Reply<unknown>) {
       clearTimeout(timer);
       waiting.delete(id);
       resolve(reply);
