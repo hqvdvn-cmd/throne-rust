@@ -35,6 +35,9 @@ pub const MAX_BACKGROUND_BLUR_PX: u8 = 32;
 pub const MAX_BACKGROUND_OVERLAY_OPACITY: u8 = 85;
 pub const MIN_BACKGROUND_SURFACE_OPACITY: u8 = 45;
 pub const MAX_BACKGROUND_SURFACE_OPACITY: u8 = 100;
+pub const MIN_BACKGROUND_SCALE_PCT: u16 = 100;
+pub const MAX_BACKGROUND_SCALE_PCT: u16 = 250;
+pub const MAX_BACKGROUND_POS_PCT: u8 = 100;
 
 pub const ALLOWED_THEME_PRESETS: &[&str] = &[
     "obsidian", "midnight", "nord", "mocha", "daylight", "paper",
@@ -100,6 +103,14 @@ fn default_bg_overlay_opacity() -> u8 {
 
 fn default_bg_surface_opacity() -> u8 {
     82
+}
+
+fn default_bg_scale_pct() -> u16 {
+    100
+}
+
+fn default_bg_pos_pct() -> u8 {
+    50
 }
 
 /// Origin category for an imported proxy node.
@@ -287,6 +298,12 @@ pub struct BackgroundSettings {
     pub overlay_opacity: u8,
     #[serde(default = "default_bg_surface_opacity")]
     pub surface_opacity: u8,
+    #[serde(default = "default_bg_scale_pct", alias = "imageScale")]
+    pub scale_pct: u16,
+    #[serde(default = "default_bg_pos_pct", alias = "imagePosX")]
+    pub pos_x_pct: u8,
+    #[serde(default = "default_bg_pos_pct", alias = "imagePosY")]
+    pub pos_y_pct: u8,
 }
 
 impl Default for BackgroundSettings {
@@ -299,6 +316,9 @@ impl Default for BackgroundSettings {
             blur_px: default_bg_blur_px(),
             overlay_opacity: default_bg_overlay_opacity(),
             surface_opacity: default_bg_surface_opacity(),
+            scale_pct: default_bg_scale_pct(),
+            pos_x_pct: default_bg_pos_pct(),
+            pos_y_pct: default_bg_pos_pct(),
         }
     }
 }
@@ -613,6 +633,24 @@ pub fn validate_appearance_settings(appearance: &AppearanceSettings) -> Result<(
             bg.surface_opacity
         )));
     }
+    if !(MIN_BACKGROUND_SCALE_PCT..=MAX_BACKGROUND_SCALE_PCT).contains(&bg.scale_pct) {
+        return Err(CoreError::InvalidArgument(format!(
+            "background.scalePct must be between {MIN_BACKGROUND_SCALE_PCT} and {MAX_BACKGROUND_SCALE_PCT} (got {}).",
+            bg.scale_pct
+        )));
+    }
+    if bg.pos_x_pct > MAX_BACKGROUND_POS_PCT {
+        return Err(CoreError::InvalidArgument(format!(
+            "background.posXPct must be between 0 and {MAX_BACKGROUND_POS_PCT} (got {}).",
+            bg.pos_x_pct
+        )));
+    }
+    if bg.pos_y_pct > MAX_BACKGROUND_POS_PCT {
+        return Err(CoreError::InvalidArgument(format!(
+            "background.posYPct must be between 0 and {MAX_BACKGROUND_POS_PCT} (got {}).",
+            bg.pos_y_pct
+        )));
+    }
     Ok(())
 }
 
@@ -861,7 +899,13 @@ pub fn remove_nodes_by_config_sigs(
         return Ok(0);
     }
     let raw = fs::read_to_string(nodes_path)?;
-    let parsed = parse_proxy_uri_list(&raw, ParseOptions::default());
+    let parsed = parse_proxy_uri_list(
+        &raw,
+        ParseOptions {
+            dedupe_by_endpoint: false,
+            ..ParseOptions::default()
+        },
+    );
     if parsed.truncated_candidates > 0 {
         return Err(CoreError::InvalidArgument(format!(
             "Existing nodes file exceeds maximum of {MAX_PARSED_NODE_CANDIDATES} proxy node candidates ({} truncated); refusing to rewrite and truncate nodes.",
@@ -1569,12 +1613,22 @@ pub fn parse_subscription_body_bounded<R: Read>(
         )));
     }
     let text = String::from_utf8_lossy(&buf);
-    let parsed = parse_proxy_uri_list(&text, ParseOptions::default());
+    let mut parsed = parse_proxy_uri_list(
+        &text,
+        ParseOptions {
+            dedupe_by_endpoint: false,
+            ..ParseOptions::default()
+        },
+    );
     if parsed.truncated_candidates > 0 {
         return Err(CoreError::InvalidArgument(format!(
             "Subscription exceeds maximum of {MAX_PARSED_NODE_CANDIDATES} proxy node candidates."
         )));
     }
+    let mut seen_sigs = HashSet::new();
+    parsed
+        .candidates
+        .retain(|c| !c.config_sig.is_empty() && seen_sigs.insert(c.config_sig.clone()));
     Ok(parsed)
 }
 
@@ -1725,6 +1779,7 @@ pub fn save_routing_config(path: &Path, config: &RoutingConfig) -> Result<()> {
         "layers": config.layers,
         "layersExplicit": config.layers_explicit,
         "valveSdrEnabled": config.valve_sdr_enabled,
+        "bypassLan": config.bypass_lan,
         "bypassLanAndValveInGlobal": config.bypass_lan_and_valve_in_global,
         "throneGroupName": config.throne_group_name,
         "throneRouteName": config.throne_route_name,
@@ -1855,5 +1910,45 @@ mod tests {
             .unwrap();
         h4.join().unwrap();
         assert!(matches!(err4, CoreError::Network(_)));
+    }
+
+    #[test]
+    fn background_framing_defaults_and_validation() {
+        let mut appearance = AppearanceSettings::default();
+        assert_eq!(appearance.background.scale_pct, 100);
+        assert_eq!(appearance.background.pos_x_pct, 50);
+        assert_eq!(appearance.background.pos_y_pct, 50);
+        assert!(validate_appearance_settings(&appearance).is_ok());
+
+        let serialized = serde_json::to_value(&appearance.background).unwrap();
+        assert_eq!(serialized["scalePct"], 100);
+        assert_eq!(serialized["posXPct"], 50);
+        assert_eq!(serialized["posYPct"], 50);
+
+        appearance.background.scale_pct = 250;
+        appearance.background.pos_x_pct = 0;
+        appearance.background.pos_y_pct = 100;
+        assert!(validate_appearance_settings(&appearance).is_ok());
+
+        // Legacy JSON missing new framing fields must deserialize with defaults.
+        let legacy: BackgroundSettings = serde_json::from_str(
+            r#"{"kind":"image","presetId":"aurora","hasCustomImage":true,"imageVersion":3,"blurPx":3,"overlayOpacity":44,"surfaceOpacity":77}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.scale_pct, 100);
+        assert_eq!(legacy.pos_x_pct, 50);
+        assert_eq!(legacy.pos_y_pct, 50);
+
+        // Out-of-range values rejected.
+        appearance.background.scale_pct = 99;
+        assert!(validate_appearance_settings(&appearance).is_err());
+        appearance.background.scale_pct = 251;
+        assert!(validate_appearance_settings(&appearance).is_err());
+        appearance.background.scale_pct = 150;
+        appearance.background.pos_x_pct = 101;
+        assert!(validate_appearance_settings(&appearance).is_err());
+        appearance.background.pos_x_pct = 50;
+        appearance.background.pos_y_pct = 101;
+        assert!(validate_appearance_settings(&appearance).is_err());
     }
 }

@@ -13,6 +13,12 @@ import { Modal, Segments, Toggle } from "../components/Controls";
 import { translate } from "../i18n";
 import {
   addRules,
+  actionOf,
+  actionsIn,
+  assignAction,
+  conflicts,
+  routingDraft,
+  splitLayer,
   builtIn,
   byPriority,
   mergeRouting,
@@ -21,7 +27,6 @@ import {
 } from "../routing";
 import { useDraft } from "../useDraft";
 import type {
-  Action,
   Lang,
   Outbound,
   Routing,
@@ -74,6 +79,7 @@ function OutboundPicker({
   const t = translate(lang),
     [query, setQuery] = useState("");
   const kind = value.kind;
+  if (kind === "direct" || kind === "block") return null;
   const choices =
     value.kind === "singleNode"
       ? state.nodes.map((n) => [n.configSig, n.name] as const)
@@ -95,9 +101,11 @@ function OutboundPicker({
       <span className="field-name">{t("outbound")}</span>
       <Segments
         label={t("outbound")}
-        items={(
-          ["default", "direct", "block", "singleNode", "group"] as const
-        ).map((k) => [k, t(k)] as const)}
+        items={[
+          ["default", t("mainServer")],
+          ["singleNode", t("specificServer")],
+          ["group", t("group")],
+        ]}
         current={kind}
         onSelect={(k) =>
           change(
@@ -169,12 +177,14 @@ function OutboundPicker({
 
 type Update = (changes: Partial<RoutingLayer>) => void;
 function Rules({
+  layers,
   layer,
   lang,
   update,
   input,
   setInput,
 }: {
+  layers: RoutingLayer[];
   layer: RoutingLayer;
   lang: Lang;
   update: Update;
@@ -182,10 +192,10 @@ function Rules({
   setInput: (s: string) => void;
 }) {
   const t = translate(lang),
-    [action, setAction] = useState<Action>("proxy"),
+    action = actionOf(layer),
     [error, setError] = useState("");
+  const result = addRules(layer, action, input);
   function add() {
-    const result = addRules(layer, action, input);
     if (result.invalid) {
       setError(t("invalidRule") + " · " + result.invalid);
       return;
@@ -210,17 +220,6 @@ function Rules({
   });
   return (
     <div className="stack rules">
-      <div className="between">
-        <h2>{t("rules")}</h2>
-        <Segments
-          label={t("rules")}
-          current={action}
-          onSelect={setAction}
-          items={(["proxy", "direct", "block"] as const).map(
-            (a) => [a, t(a)] as const,
-          )}
-        />
-      </div>
       <div className="rule-field">
         <label>
           {t("ruleInput")}
@@ -253,6 +252,18 @@ function Rules({
       </div>
       {error && <p role="alert">{error}</p>}
       {!!chips.length && <div className="chips">{chips}</div>}
+      <div role="status" className="conflicts">
+        {conflicts({ ...layer, ...result.edits }, layers).map(
+          ({ type, rule, other, otherId, winner, winnerId }) => (
+            <p key={JSON.stringify([otherId, type, rule])} data-tone="amber">
+              {t(winnerId === layer.id ? "firstMatch" : "higherMatch")
+                .replace("{rule}", () => rule)
+                .replace("{other}", () => other)
+                .replace("{winner}", () => winner)}
+            </p>
+          ),
+        )}
+      </div>
     </div>
   );
 }
@@ -286,14 +297,74 @@ function Sdr({ state, lang, run, pending }: ViewProps) {
   );
 }
 
+export function GlobalRouting({
+  state,
+  lang,
+  run,
+  pending,
+  close,
+}: ViewProps & { close?: () => void }) {
+  const t = translate(lang);
+  const source = routingDraft(state.routing);
+  const { draft, patch, dirty, save, saved } = useDraft({
+    bypassLan: source.bypassLan ?? true,
+    directDns: source.directDns ?? "",
+  });
+  const [error, setError] = useState("");
+  const busy =
+    pending.has("saveRoutingLayers") || pending.has("toggleRoutingLayer");
+  return (
+    <section className={close ? "stack globals" : "panel stack globals"}>
+      {!close && <h2>{t("globalRouting")}</h2>}
+      <div className="between">
+        <strong>{t("bypass")}</strong>
+        <Toggle
+          label={t("bypass")}
+          checked={draft.bypassLan}
+          disabled={busy}
+          onChange={(bypassLan) => patch({ bypassLan })}
+        />
+      </div>
+      <label>
+        {t("dns")}
+        <input
+          value={draft.directDns}
+          placeholder={t("automatic")}
+          spellCheck={false}
+          disabled={busy}
+          onChange={(e) => {
+            patch({ directDns: e.target.value });
+            setError("");
+          }}
+        />
+      </label>
+      {error && <p role="alert">{error}</p>}
+      <button
+        disabled={busy || !dirty}
+        onClick={async () => {
+          const result = await save(
+            run("saveRoutingLayers", {
+              ...source,
+              ...draft,
+              directDns: draft.directDns.trim(),
+            }),
+          );
+          if (result.ok) close?.();
+          else if (close) setError(result.error);
+        }}
+      >
+        <Check />
+        {t(saved ? "saved" : "save")}
+      </button>
+    </section>
+  );
+}
+
 export function RoutingView(props: ViewProps & { close?: () => void }) {
   const { lang, state, pending, run, layerId, close } = props,
     t = translate(lang);
   const { draft, patch, save, saved, dirty } = useDraft(
-    {
-      defaultAction: state.routing.defaultAction,
-      layers: state.routing.layers,
-    },
+    routingDraft(state.routing),
     mergeRouting,
   );
   const layers = [...draft.layers].sort(byPriority);
@@ -302,6 +373,7 @@ export function RoutingView(props: ViewProps & { close?: () => void }) {
   );
   const layer =
     layers.find((l) => l.id === selected) ?? (close ? undefined : layers[0]);
+  const used = layer ? actionsIn(layer) : [];
   const [error, setError] = useState(""),
     [input, setInput] = useState("");
   if (layer && selected !== layer.id) {
@@ -325,7 +397,7 @@ export function RoutingView(props: ViewProps & { close?: () => void }) {
     const local = !persisted.has(from) || !persisted.has(to);
     const order = local
       ? [...layers]
-      : [...state.routing.layers].sort(byPriority);
+      : routingDraft(state.routing).layers.sort(byPriority);
     const a = order.findIndex((l) => l.id === from);
     const b = order.findIndex((l) => l.id === to);
     [order[a], order[b]] = [order[b], order[a]];
@@ -333,7 +405,7 @@ export function RoutingView(props: ViewProps & { close?: () => void }) {
     if (local) patch({ layers: reordered });
     else
       void run("saveRoutingLayers", {
-        defaultAction: state.routing.defaultAction,
+        ...routingDraft(state.routing),
         layers: reordered,
       });
   }
@@ -391,6 +463,7 @@ export function RoutingView(props: ViewProps & { close?: () => void }) {
                   data-selected={layer?.id === l.id}
                   key={l.id}
                 >
+                  <span className="rank">#{i + 1}</span>
                   <Toggle
                     label={l.name || t("newLayer")}
                     checked={l.enabled}
@@ -452,128 +525,178 @@ export function RoutingView(props: ViewProps & { close?: () => void }) {
               disabled={saving}
               change={(defaultAction) =>
                 run("saveRoutingLayers", {
+                  ...routingDraft(state.routing),
                   defaultAction,
-                  layers: state.routing.layers,
                 })
               }
             />
           </section>
-          <Sdr {...props} />
+          <GlobalRouting {...props} />
         </div>
       )}
-      <section className={close ? "stack editor" : "panel stack editor"}>
-        {layer && (
-          <>
-            <div className="name-row">
-              <label>
-                {t("name")}
-                <input
-                  value={layer.name}
-                  onChange={(e) => update(layer.id, { name: e.target.value })}
-                />
-              </label>
-              {!close && !builtIn.has(layer.id) && (
-                <Modal
-                  lang={lang}
-                  title={t("removeLayer")}
-                  description={layer.name}
-                  trigger={
-                    <button
-                      className="icon-btn danger"
-                      title={t("removeLayer")}
-                      aria-label={t("removeLayer")}
-                    >
-                      <Trash2 />
-                    </button>
-                  }
-                >
-                  {(dismiss) => (
-                    <div className="actions">
-                      <button onClick={dismiss}>{t("cancel")}</button>
-                      <button
-                        className="danger"
-                        onClick={() => {
-                          patch({
-                            layers: draft.layers.filter(
-                              (l) => l.id !== layer.id,
-                            ),
-                          });
-                          setInput("");
-                          setError("");
-                          dismiss();
-                        }}
-                      >
-                        {t("removeLayer")}
-                      </button>
-                    </div>
-                  )}
-                </Modal>
-              )}
-            </div>
-            <OutboundPicker
-              lang={lang}
-              state={state}
-              value={layer.outbound}
-              change={(outbound) => update(layer.id, { outbound })}
-            />
-            <div className="two layer-toggles">
-              {(
-                [
-                  ["valveSdrEnabled", "valve"],
-                  ["bypassLan", "bypass"],
-                ] as const
-              ).map(([field, label]) => (
-                <div className="between" key={field}>
-                  <strong>{t(label)}</strong>
-                  <Toggle
-                    label={t(label)}
-                    checked={layer[field]}
-                    onChange={(value) => update(layer.id, { [field]: value })}
+      <div className="stack">
+        <section className={close ? "stack editor" : "panel stack editor"}>
+          {layer && (
+            <>
+              <div className="name-row">
+                <label>
+                  {t("name")}
+                  <input
+                    value={layer.name}
+                    onChange={(e) => update(layer.id, { name: e.target.value })}
                   />
+                </label>
+                {!close && !builtIn.has(layer.id) && (
+                  <Modal
+                    lang={lang}
+                    title={t("removeLayer")}
+                    description={layer.name}
+                    trigger={
+                      <button
+                        className="icon-btn danger"
+                        title={t("removeLayer")}
+                        aria-label={t("removeLayer")}
+                      >
+                        <Trash2 />
+                      </button>
+                    }
+                  >
+                    {(dismiss) => (
+                      <div className="actions">
+                        <button onClick={dismiss}>{t("cancel")}</button>
+                        <button
+                          className="danger"
+                          onClick={() => {
+                            patch({
+                              layers: draft.layers.filter(
+                                (l) => l.id !== layer.id,
+                              ),
+                            });
+                            setInput("");
+                            setError("");
+                            dismiss();
+                          }}
+                        >
+                          {t("removeLayer")}
+                        </button>
+                      </div>
+                    )}
+                  </Modal>
+                )}
+              </div>
+              {used.length > 1 ? (
+                <div className="stack migration">
+                  <p data-tone="amber">{t("mixed")}</p>
+                  {used.map((a) => (
+                    <div key={a}>
+                      <strong>{t(a)}</strong>
+                      <p>
+                        {types
+                          .flatMap((type) => [
+                            ...layer[`${a}${type}`],
+                            ...(a !== "proxy" && a === actionOf(layer)
+                              ? layer[`proxy${type}`]
+                              : []),
+                          ])
+                          .join(", ")}
+                        {a === "direct" &&
+                          layer.valveSdrEnabled &&
+                          " · Valve SDR"}
+                      </p>
+                    </div>
+                  ))}
+                  {layers.length + used.length - 1 > 32 ? (
+                    <p>{t("layerLimit")}</p>
+                  ) : (
+                    <button
+                      onClick={() =>
+                        patch({ layers: splitLayer(layers, layer, t) })
+                      }
+                    >
+                      {t("splitLayer")}
+                    </button>
+                  )}
                 </div>
-              ))}
+              ) : (
+                <>
+                  <div className="stack layer-action">
+                    <span className="field-name">{t("layerAction")}</span>
+                    <Segments
+                      label={t("layerAction")}
+                      current={actionOf(layer)}
+                      items={[
+                        ["proxy", t("proxy")],
+                        ["direct", t("directAction")],
+                        ["block", t("block")],
+                      ]}
+                      onSelect={(action) =>
+                        update(layer.id, assignAction(layer, action))
+                      }
+                    />
+                  </div>
+                  {actionOf(layer) === "proxy" && (
+                    <OutboundPicker
+                      lang={lang}
+                      state={state}
+                      value={layer.outbound}
+                      change={(outbound) => update(layer.id, { outbound })}
+                    />
+                  )}
+                  {actionOf(layer) === "direct" &&
+                    layer.id !== "block-list" && (
+                      <div className="between valve-setting">
+                        <div>
+                          <strong>{t("valve")}</strong>
+                          <small>{t("valveHint")}</small>
+                        </div>
+                        <Toggle
+                          label={t("valve")}
+                          checked={layer.valveSdrEnabled}
+                          onChange={(valveSdrEnabled) =>
+                            update(layer.id, { valveSdrEnabled })
+                          }
+                        />
+                      </div>
+                    )}
+                  <Rules
+                    layers={layers}
+                    key={layer.id}
+                    layer={layer}
+                    lang={lang}
+                    update={(changes) => update(layer.id, changes)}
+                    input={input}
+                    setInput={(v) => {
+                      setInput(v);
+                      setError("");
+                    }}
+                  />
+                </>
+              )}
+            </>
+          )}
+          {error && <p role="alert">{error}</p>}
+          {close && !layer ? (
+            <p>{t("noMatches")}</p>
+          ) : (
+            <div className="between save-row">
+              <small role="status">{t(dirty ? "unsaved" : "nextStart")}</small>
+              <button
+                className="primary"
+                disabled={saving || !dirty}
+                onClick={submit}
+              >
+                <Check />
+                {t(saved ? "saved" : "save")}
+              </button>
             </div>
-            <label>
-              {t("dns")}
-              <input
-                value={layer.directDns ?? ""}
-                spellCheck={false}
-                placeholder={t("automatic")}
-                onChange={(e) =>
-                  update(layer.id, { directDns: e.target.value || null })
-                }
-              />
-            </label>
-            <Rules
-              key={layer.id}
-              layer={layer}
-              lang={lang}
-              update={(changes) => update(layer.id, changes)}
-              input={input}
-              setInput={(v) => {
-                setInput(v);
-                setError("");
-              }}
-            />
-          </>
-        )}
-        {error && <p role="alert">{error}</p>}
-        {close && !layer ? (
-          <p>{t("noMatches")}</p>
-        ) : (
-          <div className="between save-row">
-            <small role="status">{t(dirty ? "unsaved" : "nextStart")}</small>
-            <button
-              className="primary"
-              disabled={saving || !dirty}
-              onClick={submit}
-            >
-              <Check />
-              {t(saved ? "saved" : "save")}
-            </button>
-          </div>
-        )}
-      </section>
+          )}
+        </section>
+        {!close &&
+          layer &&
+          used.length === 1 &&
+          actionOf(layer) === "direct" &&
+          layer.id !== "block-list" && <Sdr {...props} />}
+      </div>
     </div>
   );
 }

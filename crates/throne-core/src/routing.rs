@@ -19,11 +19,16 @@ pub const MAX_ROUTING_LAYERS: usize = 32;
 
 pub const DEFAULT_PRIVATE_CIDRS: &[&str] = &[
     "10.0.0.0/8",
+    "100.64.0.0/10",
     "127.0.0.0/8",
     "169.254.0.0/16",
     "172.16.0.0/12",
     "192.168.0.0/16",
 ];
+
+/// Tailscale CGNAT (RFC 6598) IPv4 and ULA IPv6 ranges routed via the OS routing table
+/// (unpinned `direct-local`) so local mesh peers such as `100.x.x.x` remain reachable while VPN is on.
+pub const DEFAULT_TAILSCALE_CIDRS: &[&str] = &["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
 
 pub const DEFAULT_THRONE_EXTRA_PRIVATE_RANGES: &[&str] = &[
     "224.0.0.0/4",
@@ -273,6 +278,8 @@ pub struct RoutingConfig {
     pub layers_explicit: bool,
     #[serde(default = "default_true")]
     pub valve_sdr_enabled: bool,
+    #[serde(default = "default_true")]
+    pub bypass_lan: bool,
     #[serde(default = "default_true")]
     pub bypass_lan_and_valve_in_global: bool,
     pub throne_group_name: String,
@@ -533,18 +540,18 @@ pub fn validate_routing_layers(layers: Vec<RoutingLayer>) -> Result<Vec<RoutingL
 }
 
 /// Synchronize legacy flat routing flags (`routing_mode`, `valve_sdr_enabled`,
-/// `bypass_lan_and_valve_in_global`) with `default_action` and active `layers`.
+/// `bypass_lan_and_valve_in_global`) with `default_action`, global `bypass_lan`, and active `layers`.
 pub fn sync_legacy_routing_fields_from_layers(config: &mut RoutingConfig) {
     config.routing_mode = match config.default_action {
         DefaultRouteAction::Proxy => RoutingMode::Rule,
         DefaultRouteAction::Direct => RoutingMode::SplitProxyOnly,
     };
+    let any_valve = config.layers.iter().any(|l| l.enabled && l.valve_sdr_enabled);
+    let any_lan = config.bypass_lan || config.layers.iter().any(|l| l.enabled && l.bypass_lan);
     if !config.layers.is_empty() {
-        let any_valve = config.layers.iter().any(|l| l.enabled && l.valve_sdr_enabled);
-        let any_lan = config.layers.iter().any(|l| l.enabled && l.bypass_lan);
         config.valve_sdr_enabled = any_valve;
-        config.bypass_lan_and_valve_in_global = any_valve || any_lan;
     }
+    config.bypass_lan_and_valve_in_global = any_valve || any_lan;
 }
 
 fn extract_routing_mode(obj: &serde_json::Map<String, Value>) -> Result<RoutingMode> {
@@ -1215,6 +1222,10 @@ pub fn merge_routing_config(user_config: &Value, overrides: &RoutingOverrides) -
     let valve_sdr_enabled = extract_bool_field(obj, "valveSdrEnabled", true)?;
     let bypass_lan_and_valve_in_global =
         extract_bool_field(obj, "bypassLanAndValveInGlobal", true)?;
+    let explicit_bypass_lan = match obj.get("bypassLan") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(extract_bool_field(obj, "bypassLan", true)?),
+    };
 
     let proxy_domains = merge_list(&[], "proxyDomains")?;
     let proxy_domain_suffixes = merge_list(&[], "proxyDomainSuffixes")?;
@@ -1331,12 +1342,24 @@ pub fn merge_routing_config(user_config: &Value, overrides: &RoutingOverrides) -
         }
     };
 
+    let bypass_lan = match explicit_bypass_lan {
+        Some(val) => val,
+        None => {
+            if layers_explicit {
+                layers.iter().any(|l| l.enabled && l.bypass_lan)
+            } else {
+                routing_mode != RoutingMode::Global || bypass_lan_and_valve_in_global
+            }
+        }
+    };
+
     Ok(RoutingConfig {
         routing_mode,
         default_action,
         layers,
         layers_explicit,
         valve_sdr_enabled,
+        bypass_lan,
         bypass_lan_and_valve_in_global,
         throne_group_name,
         throne_route_name,

@@ -4,6 +4,7 @@ import {
   Activity,
   Check,
   ChevronRight,
+  ChevronDown,
   Database,
   Gauge,
   Link2,
@@ -20,6 +21,15 @@ import {
   Membership,
   RemoveCollection,
 } from "../components/ServerDialogs";
+import {
+  activeServer,
+  changingServer,
+  connectServer,
+  fastestFirst,
+  latency,
+  testingServers,
+} from "../servers";
+import { useServerMenu } from "../components/ServerContextMenu";
 import { GroupEditor } from "../components/GroupEditor";
 import type { ViewProps, ServerNode, Subscription, Lang } from "../types";
 const protocols = {
@@ -63,8 +73,15 @@ function SubscriptionInfo({ sub, lang }: { sub: Subscription; lang: Lang }) {
 type Filter = "all" | ServerNode["protocol"];
 export function ServersView(props: ViewProps) {
   const { lang, run, state, pending } = props,
-    { nodes, subscriptions, groups, busy, vpn } = state,
+    { nodes, subscriptions, groups, busy } = state,
     t = translate(lang);
+  const { handlers, menu } = useServerMenu(props);
+  const [expanded, setExpanded] = useState({
+    subscriptions: true,
+    groups: true,
+  });
+  const activeNode = activeServer(state);
+  const changing = changingServer(props);
   const advanced = state.settings.uiMode === "advanced";
   const [selected, setSelected] = useState(""),
     [query, setQuery] = useState(""),
@@ -84,7 +101,7 @@ export function ServersView(props: ViewProps) {
         .toLowerCase()
         .includes(search),
   );
-  rows.sort((a, b) => (a.httpsMs || Infinity) - (b.httpsMs || Infinity));
+  rows.sort(fastestFirst);
   const scope =
     search || protocol !== "all"
       ? { nodeSigs: rows.map((n) => n.configSig) }
@@ -93,12 +110,31 @@ export function ServersView(props: ViewProps) {
         : sub
           ? { subscriptionId: sub.id }
           : {};
-  const testing =
-    busy.ping ||
-    pending.has("pingNodes") ||
-    busy.benchmark ||
-    busy.hourly ||
-    pending.has("runBenchmark");
+  const testing = testingServers(props);
+  function addCollection(key: "groups" | "subscriptions", compact = false) {
+    const label = t(key === "groups" ? "newGroup" : "addSubscription");
+    const trigger = (
+      <button
+        className={compact ? "icon-btn compact" : "empty-collection"}
+        aria-label={label}
+        title={label}
+        onClick={() => setExpanded({ ...expanded, [key]: true })}
+      >
+        <Plus />
+        {!compact && label}
+      </button>
+    );
+    return key === "groups" ? (
+      <GroupEditor lang={lang} run={run} trigger={trigger} />
+    ) : (
+      <ImportDialog
+        lang={lang}
+        run={run}
+        advanced={advanced}
+        trigger={trigger}
+      />
+    );
+  }
   return (
     <div className="stack servers" data-advanced={advanced}>
       <div className="toolbar">
@@ -169,53 +205,56 @@ export function ServersView(props: ViewProps) {
           ).map(([key, items, Icon]) => (
             <div key={key} className="collection-section">
               <div className="between">
-                <h3>{t(key)}</h3>
-                {key === "groups" && advanced ? (
-                  <GroupEditor
-                    lang={lang}
-                    run={run}
-                    trigger={
-                      <button
-                        className="icon-btn compact"
-                        aria-label={t("newGroup")}
-                      >
-                        <Plus />
-                      </button>
-                    }
-                  />
-                ) : (
-                  items.length
-                )}
-              </div>
-              {items.map((item) => (
-                <div className="collection" key={item.id}>
+                <h3>
                   <button
-                    className="collection-main"
-                    aria-pressed={
-                      selected === ("nodeSigs" in item ? "g:" : "s:") + item.id
-                    }
+                    className="quiet disclosure"
+                    aria-expanded={expanded[key]}
+                    aria-controls={"list-" + key}
                     onClick={() =>
-                      setSelected(("nodeSigs" in item ? "g:" : "s:") + item.id)
+                      setExpanded({ ...expanded, [key]: !expanded[key] })
                     }
                   >
-                    <Icon />
-                    <span>
-                      <strong>{item.name}</strong>
-                      <small>
-                        {count(
-                          lang,
-                          "nodeSigs" in item
-                            ? item.nodeSigs.length
-                            : item.nodeCount,
-                          "node",
-                        )}
-                      </small>
-                      {!("nodeSigs" in item) && (
-                        <SubscriptionInfo sub={item} lang={lang} />
-                      )}
-                    </span>
+                    <ChevronDown />
+                    {t(key)}
+                    <span>{items.length}</span>
                   </button>
-                  {(advanced || key === "subscriptions") && (
+                </h3>
+                {addCollection(key, true)}
+              </div>
+              <div id={"list-" + key} hidden={!expanded[key]}>
+                {!items.length && addCollection(key)}
+                {items.map((item) => (
+                  <div className="collection" key={item.id}>
+                    <button
+                      className="collection-main"
+                      aria-pressed={
+                        selected ===
+                        ("nodeSigs" in item ? "g:" : "s:") + item.id
+                      }
+                      onClick={() =>
+                        setSelected(
+                          ("nodeSigs" in item ? "g:" : "s:") + item.id,
+                        )
+                      }
+                    >
+                      <Icon />
+                      <span>
+                        <strong>{item.name}</strong>
+                        <small>
+                          {count(
+                            lang,
+                            "nodeSigs" in item
+                              ? item.nodeSigs.length
+                              : item.nodeCount,
+                            "node",
+                          )}
+                        </small>
+                        {!("nodeSigs" in item) && (
+                          <SubscriptionInfo sub={item} lang={lang} />
+                        )}
+                      </span>
+                    </button>
+
                     <div className="collection-actions">
                       {"nodeSigs" in item ? (
                         <GroupEditor
@@ -261,9 +300,9 @@ export function ServersView(props: ViewProps) {
                         }}
                       />
                     </div>
-                  )}
-                </div>
-              ))}
+                  </div>
+                ))}
+              </div>
             </div>
           ))}
         </section>
@@ -306,39 +345,28 @@ export function ServersView(props: ViewProps) {
                   </thead>
                   <tbody>
                     {rows.map((n) => {
-                      const connected = vpn.state.status === "connected";
-                      const active =
-                        connected &&
-                        vpn.activeProfile.kind === "singleNode" &&
-                        vpn.activeProfile.configSig === n.configSig;
-                      const changing =
-                        busy.connecting ||
-                        ["connect", "disconnect", "switchProfile"].some((cmd) =>
-                          pending.has(cmd),
-                        ) ||
-                        vpn.state.status === "connecting" ||
-                        vpn.state.status === "stopping";
+                      const active = activeNode === n;
+                      const ping = latency(n);
                       return (
-                        <tr key={n.configSig} data-active={active}>
+                        <tr
+                          key={n.configSig}
+                          data-active={active}
+                          {...handlers(n.configSig)}
+                        >
                           <td>
                             <button
                               className="server-name"
-                              disabled={changing || active}
+                              aria-disabled={changing || active}
+                              aria-haspopup="menu"
                               aria-label={
                                 t(active ? "connected" : "connect") +
                                 " · " +
                                 n.name
                               }
-                              onClick={() =>
-                                connected
-                                  ? run("switchProfile", {
-                                      profile: {
-                                        kind: "singleNode",
-                                        configSig: n.configSig,
-                                      },
-                                    })
-                                  : run("connect", { configSig: n.configSig })
-                              }
+                              onClick={() => {
+                                if (!changing && !active)
+                                  void connectServer(props, n.configSig);
+                              }}
                             >
                               {active ? <Check /> : <ChevronRight />}
                               <strong>{n.name}</strong>
@@ -362,17 +390,13 @@ export function ServersView(props: ViewProps) {
                           )}
                           <td
                             data-tone={
-                              n.alive === false
-                                ? "rose"
-                                : n.httpsMs
-                                  ? "green"
-                                  : ""
+                              n.alive === false ? "rose" : ping ? "green" : ""
                             }
                           >
                             {n.alive === false
                               ? t("offline")
-                              : n.httpsMs
-                                ? Math.round(n.httpsMs) + " " + t("ms")
+                              : ping
+                                ? Math.round(ping) + " " + t("ms")
                                 : "—"}
                           </td>
                           {advanced && (
@@ -394,6 +418,7 @@ export function ServersView(props: ViewProps) {
           </div>
         </section>
       </div>
+      {menu}
     </div>
   );
 }

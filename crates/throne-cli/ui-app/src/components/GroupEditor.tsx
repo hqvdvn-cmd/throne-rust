@@ -8,11 +8,13 @@ export function GroupEditor({
   lang,
   run,
   group,
+  nodeSigs,
   trigger,
 }: {
   lang: Lang;
   run: Run;
   group?: CustomGroup;
+  nodeSigs?: string[];
   trigger: ReactElement;
 }) {
   const t = translate(lang);
@@ -23,7 +25,13 @@ export function GroupEditor({
       trigger={trigger}
     >
       {(close) => (
-        <GroupForm lang={lang} group={group} run={run} close={close} />
+        <GroupForm
+          lang={lang}
+          group={group}
+          nodeSigs={nodeSigs}
+          run={run}
+          close={close}
+        />
       )}
     </Modal>
   );
@@ -32,11 +40,13 @@ function GroupForm({
   lang,
   run,
   group,
+  nodeSigs,
   close,
 }: {
   lang: Lang;
   run: Run;
   group?: CustomGroup;
+  nodeSigs?: string[];
   close: () => void;
 }) {
   const t = translate(lang);
@@ -52,7 +62,7 @@ function GroupForm({
     setSaving(true);
     const result = group
       ? await run("renameGroup", { id: group.id, name: trimmed })
-      : await run("createGroup", { name: trimmed, nodeSigs: [] });
+      : await run("createGroup", { name: trimmed, nodeSigs: nodeSigs ?? [] });
     setSaving(false);
     if (result.ok) close();
     else setError(result.error);

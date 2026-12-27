@@ -36,7 +36,8 @@ export function Toggle({
 }
 type ModalProps = {
   lang: Lang;
-  trigger: ReactElement;
+  trigger?: ReactElement;
+  onDismiss?: () => void;
   title: string;
   description?: string;
   children: (close: () => void) => ReactNode;
@@ -45,13 +46,18 @@ type ModalProps = {
 export function Modal({
   lang,
   trigger,
+  onDismiss,
   title,
   description,
   children,
 }: ModalProps) {
   const id = useId(),
     ref = useRef<HTMLDialogElement>(null);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(!trigger);
+  function changeOpen(next: boolean) {
+    setOpen(next);
+    if (!next) onDismiss?.();
+  }
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -59,18 +65,20 @@ export function Modal({
     else el.close();
   }, [open]);
   return (
-    <Dialog.Root open={open} onOpenChange={setOpen}>
-      <Dialog.Trigger asChild aria-controls={open ? id : undefined}>
-        {trigger}
-      </Dialog.Trigger>
+    <Dialog.Root open={open} onOpenChange={changeOpen}>
+      {trigger && (
+        <Dialog.Trigger asChild aria-controls={open ? id : undefined}>
+          {trigger}
+        </Dialog.Trigger>
+      )}
       <dialog
         id={id}
         ref={ref}
         aria-labelledby={id + "-title"}
         aria-describedby={description ? id + "-desc" : undefined}
-        onCancel={() => setOpen(false)}
+        onCancel={() => changeOpen(false)}
         onClick={(e) => {
-          if (e.target === e.currentTarget) setOpen(false);
+          if (e.target === e.currentTarget) changeOpen(false);
         }}
       >
         {open && (
@@ -89,7 +97,7 @@ export function Modal({
                 {description}
               </Dialog.Description>
             )}
-            {children(() => setOpen(false))}
+            {children(() => changeOpen(false))}
           </div>
         )}
       </dialog>

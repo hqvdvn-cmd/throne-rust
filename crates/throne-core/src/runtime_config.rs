@@ -17,7 +17,7 @@ use crate::parser::{strip_metric_prefix, to_sing_box_outbound, NodeCandidate, Pr
 use crate::paths::{atomic_write, ensure_dir, path_to_forward_slashes};
 use crate::routing::{
     default_routing_layers, normalize_direct_dns, DefaultRouteAction, LayerOutbound, RoutingConfig,
-    RoutingLayer, RoutingMode, DEFAULT_PRIVATE_CIDRS,
+    RoutingLayer, RoutingMode, DEFAULT_PRIVATE_CIDRS, DEFAULT_TAILSCALE_CIDRS,
 };
 use crate::scoring::BenchNodeResult;
 use crate::status_html::redact_public_text;
@@ -135,6 +135,7 @@ pub struct GeneratedLiveConfig {
     pub clash_api_secret: String,
     pub selected_node_tags: Vec<String>,
     pub active_node_label: String,
+    pub active_node_config_sig: Option<String>,
     pub valve_rule_mode: ValveRuleMode,
 }
 
@@ -280,6 +281,7 @@ struct SelectedOutbounds {
     proxy_auto_tags: Vec<String>,
     discord_auto_tags: Vec<String>,
     active_node_label: String,
+    active_node_config_sig: Option<String>,
     is_single_node: bool,
 }
 
@@ -324,6 +326,8 @@ fn select_outbounds_for_profile(
                 proxy_auto_tags: vec![short_tag.clone()],
                 discord_auto_tags: vec![short_tag],
                 active_node_label: label,
+                active_node_config_sig: (!cand.config_sig.is_empty())
+                    .then(|| cand.config_sig.clone()),
                 is_single_node: true,
             })
         }
@@ -336,6 +340,7 @@ fn select_outbounds_for_profile(
             }
             let mut node_outbounds = Vec::new();
             let mut all_node_tags = Vec::new();
+            let mut first_config_sig: Option<String> = None;
             let mut seen_sigs = HashSet::new();
             let mut seen_tags = HashSet::new();
 
@@ -354,6 +359,9 @@ fn select_outbounds_for_profile(
                 let Some(ob) = to_sing_box_outbound(&cand.raw, &short_tag) else {
                     continue;
                 };
+                if first_config_sig.is_none() && !cand.config_sig.is_empty() {
+                    first_config_sig = Some(cand.config_sig.clone());
+                }
                 node_outbounds.push(ob);
                 all_node_tags.push(short_tag);
             }
@@ -377,6 +385,7 @@ fn select_outbounds_for_profile(
                 discord_auto_tags: all_node_tags.clone(),
                 all_node_tags,
                 active_node_label,
+                active_node_config_sig: first_config_sig,
                 is_single_node: false,
             })
         }
@@ -464,6 +473,7 @@ fn select_from_benchmark(
 
     let mut node_outbounds = Vec::new();
     let mut tag_by_key = HashMap::new();
+    let mut sig_by_tag = HashMap::new();
     let mut seen_keys = HashSet::new();
     let mut all_node_tags = Vec::new();
     let mut primary_label = String::new();
@@ -487,6 +497,9 @@ fn select_from_benchmark(
             } else {
                 clean.trim().to_string()
             };
+        }
+        if !cand.config_sig.is_empty() {
+            sig_by_tag.insert(short_tag.clone(), cand.config_sig.clone());
         }
         node_outbounds.push(ob);
         tag_by_key.insert(key, short_tag.clone());
@@ -540,6 +553,10 @@ fn select_from_benchmark(
         LiveProfile::AutoSelector => format!("Auto Selector ({} nodes)", all_node_tags.len()),
         LiveProfile::SingleNode { .. } | LiveProfile::Group { .. } => primary_label,
     };
+    let active_node_config_sig = proxy_auto_tags
+        .first()
+        .and_then(|t| sig_by_tag.get(t).cloned())
+        .or_else(|| all_node_tags.first().and_then(|t| sig_by_tag.get(t).cloned()));
 
     Ok(SelectedOutbounds {
         node_outbounds,
@@ -547,6 +564,7 @@ fn select_from_benchmark(
         proxy_auto_tags,
         discord_auto_tags,
         active_node_label,
+        active_node_config_sig,
         is_single_node: false,
     })
 }
@@ -587,6 +605,7 @@ fn select_from_candidates_only(
     let mut all_node_tags = Vec::new();
     let mut hy2_tags = Vec::new();
     let mut vless_tags = Vec::new();
+    let mut sig_by_tag = HashMap::new();
     let mut seen_tags = HashSet::new();
 
     for cand in ordered {
@@ -597,6 +616,9 @@ fn select_from_candidates_only(
         let Some(ob) = to_sing_box_outbound(&cand.raw, &short_tag) else {
             continue;
         };
+        if !cand.config_sig.is_empty() {
+            sig_by_tag.insert(short_tag.clone(), cand.config_sig.clone());
+        }
         if cand.protocol == ProxyProtocol::Hysteria2 {
             hy2_tags.push(short_tag.clone());
         } else {
@@ -627,6 +649,10 @@ fn select_from_candidates_only(
         LiveProfile::AutoSelector => format!("Auto Selector ({} nodes)", all_node_tags.len()),
         LiveProfile::SingleNode { .. } | LiveProfile::Group { .. } => all_node_tags[0].clone(),
     };
+    let active_node_config_sig = proxy_auto_tags
+        .first()
+        .and_then(|t| sig_by_tag.get(t).cloned())
+        .or_else(|| all_node_tags.first().and_then(|t| sig_by_tag.get(t).cloned()));
 
     Ok(SelectedOutbounds {
         node_outbounds,
@@ -634,6 +660,7 @@ fn select_from_candidates_only(
         proxy_auto_tags,
         discord_auto_tags,
         active_node_label,
+        active_node_config_sig,
         is_single_node: false,
     })
 }
@@ -881,11 +908,15 @@ pub fn compute_tun_route_exclude_address(
         override_cidrs.extend(routing.block_cidrs.iter().cloned());
         override_cidrs.extend(routing.proxy_cidrs.iter().cloned());
 
-        return subtract_cidrs(&exclude_input, &override_cidrs);
+        let mut result = subtract_cidrs(&exclude_input, &override_cidrs)?;
+        if bypass_lan && override_cidrs.iter().all(|c| !c.contains(':')) {
+            result.push("fd7a:115c:a1e0::/48".to_string());
+        }
+        return Ok(result);
     }
 
     let enabled_layers = sorted_enabled_layers(routing);
-    let bypass_lan = enabled_layers.iter().any(|l| l.bypass_lan);
+    let bypass_lan = routing.bypass_lan || enabled_layers.iter().any(|l| l.bypass_lan);
     let apply_valve_sdr = enabled_layers.iter().any(|l| l.valve_sdr_enabled);
 
     let has_non_ip_override = !routing.block_process_names.is_empty()
@@ -934,7 +965,11 @@ pub fn compute_tun_route_exclude_address(
         }
     }
 
-    subtract_cidrs(&exclude_input, &override_cidrs)
+    let mut result = subtract_cidrs(&exclude_input, &override_cidrs)?;
+    if bypass_lan && override_cidrs.iter().all(|c| !c.contains(':')) {
+        result.push("fd7a:115c:a1e0::/48".to_string());
+    }
+    Ok(result)
 }
 
 /// Shared Routing v2 rule, DNS, and TUN `route_exclude_address` builder used by both live
@@ -978,7 +1013,7 @@ pub fn build_routing_v2_sections_with_layer_targets(
     let bypass_lan = if legacy_mode {
         !is_global || routing.bypass_lan_and_valve_in_global
     } else {
-        enabled_layers.iter().any(|l| l.bypass_lan)
+        routing.bypass_lan || enabled_layers.iter().any(|l| l.bypass_lan)
     };
     let apply_valve_sdr = if legacy_mode {
         routing.valve_sdr_enabled && (!is_global || routing.bypass_lan_and_valve_in_global)
@@ -1259,8 +1294,13 @@ pub fn build_routing_v2_sections_with_layer_targets(
         }
     }
 
-    // 3. Always Direct rules (LAN/private, Valve SDR, and user direct_* rules)
+    // 3. Always Direct rules (LAN/private, Tailscale CGNAT/ULA via unpinned direct-local, Valve SDR, and user direct_* rules)
     if bypass_lan {
+        route_rules.push(json!({
+            "ip_cidr": DEFAULT_TAILSCALE_CIDRS,
+            "action": "route",
+            "outbound": "direct-local",
+        }));
         route_rules.push(json!({
             "ip_is_private": true,
             "action": "route",
@@ -1509,7 +1549,7 @@ pub fn build_routing_v2_sections_with_layer_targets(
 ///
 /// Guarantees:
 /// - `mixed` inbound always bound strictly to `127.0.0.1:<mixed_port>`.
-/// - Optional `tun` inbound (`throne-tun`, `172.19.0.1/30`, MTU 9000, `auto_route`, `strict_route`, `stack: "mixed"`).
+/// - Optional `tun` inbound (`throne-sdr-tun`, `172.19.0.1/30`, MTU 9000, `auto_route`, `strict_route`, `stack: "mixed"`).
 /// - `experimental.clash_api` bound strictly to `127.0.0.1:<clash_api_port>` with a cryptographically strong secret.
 /// - Valve SDR bypass via `valve-sdr.srs` (if present) or inline `ip_cidr` from `valve-sdr-cidrs.json` / `valve-sdr.json` / `valve-sdr-cidrs.txt`.
 pub fn build_live_sing_box_config(
@@ -1636,7 +1676,7 @@ pub fn build_live_sing_box_config(
         let mut tun_obj = Map::new();
         tun_obj.insert("type".to_string(), json!("tun"));
         tun_obj.insert("tag".to_string(), json!("tun-in"));
-        tun_obj.insert("interface_name".to_string(), json!("throne-tun"));
+        tun_obj.insert("interface_name".to_string(), json!("throne-sdr-tun"));
         tun_obj.insert("address".to_string(), json!(["172.19.0.1/30"]));
         tun_obj.insert("mtu".to_string(), json!(9000));
         tun_obj.insert("auto_route".to_string(), json!(true));
@@ -1732,6 +1772,13 @@ pub fn build_live_sing_box_config(
         direct_outbound.insert("bind_interface".to_string(), json!(iface));
     }
     outbounds.push(Value::Object(direct_outbound));
+    // Unpinned direct outbound (no `bind_interface`) used exclusively for overlay/local mesh
+    // CIDRs such as Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) so the OS routing table
+    // delivers them to the virtual tunnel adapter instead of the physical Ethernet NIC.
+    outbounds.push(json!({
+        "type": "direct",
+        "tag": "direct-local",
+    }));
     outbounds.push(json!({
         "type": "block",
         "tag": "block",
@@ -1805,6 +1852,7 @@ pub fn build_live_sing_box_config(
         clash_api_secret,
         selected_node_tags: selected.all_node_tags,
         active_node_label: selected.active_node_label,
+        active_node_config_sig: selected.active_node_config_sig,
         valve_rule_mode,
     })
 }

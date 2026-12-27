@@ -1,8 +1,9 @@
+import { useRef } from "react";
 import { useDraft } from "../useDraft";
-import { Check, Trash2, Upload } from "lucide-react";
+import { Check, Trash2, Upload, RotateCcw } from "lucide-react";
 import { Segments } from "../components/Controls";
 import { translate, themes } from "../i18n";
-import type { Background, Theme, ViewProps } from "../types";
+import type { Background, Theme, Frame, ViewProps } from "../types";
 const gradients = [
   "aurora",
   "mesh-indigo",
@@ -16,7 +17,110 @@ const sliders = [
   ["overlayOpacity", "overlay", 0, 85, "%"],
   ["surfaceOpacity", "surface", 45, 100, "%"],
 ] as const;
-export function AppearanceView({ state, lang, run, pending }: ViewProps) {
+const defaults = { scalePct: 100, posXPct: 50, posYPct: 50 };
+function FrameEditor({
+  frame,
+  adjustFrame,
+  lang,
+  version,
+}: Pick<ViewProps, "frame" | "adjustFrame" | "lang"> & { version: number }) {
+  const t = translate(lang);
+  const drag = useRef<{
+    id: number;
+    x: number;
+    y: number;
+    frame: Frame;
+  } | null>(null);
+  const snap = (value: number) =>
+    Math.min(100, Math.max(0, Math.round(value / 5) * 5));
+  return (
+    <div className="frame-editor stack">
+      <div
+        className="frame-preview"
+        onPointerDown={(e) => {
+          if (!e.isPrimary || e.button !== 0) return;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          drag.current = {
+            id: e.pointerId,
+            x: e.clientX,
+            y: e.clientY,
+            frame,
+          };
+        }}
+        onLostPointerCapture={() => {
+          drag.current = null;
+        }}
+        onPointerMove={(e) => {
+          const start = drag.current;
+          if (!start || e.pointerId !== start.id) return;
+          const { width, height } = e.currentTarget.getBoundingClientRect();
+          const img = e.currentTarget.querySelector("img")!;
+          if (!img.naturalWidth || !img.naturalHeight) return;
+          const factor =
+            (Math.max(width / img.naturalWidth, height / img.naturalHeight) *
+              start.frame.scalePct) /
+            100;
+          // Move at pointer speed over the usable crop, avoiding unstable deltas near 100%.
+          const dx = Math.max(width * 0.25, img.naturalWidth * factor - width);
+          const dy = Math.max(
+            height * 0.25,
+            img.naturalHeight * factor - height,
+          );
+          const posXPct = snap(
+            start.frame.posXPct - (100 * (e.clientX - start.x)) / dx,
+          );
+          const posYPct = snap(
+            start.frame.posYPct - (100 * (e.clientY - start.y)) / dy,
+          );
+          if (posXPct !== frame.posXPct || posYPct !== frame.posYPct)
+            adjustFrame({ ...frame, posXPct, posYPct });
+        }}
+      >
+        <img
+          draggable={false}
+          src={"/bg/active?v=" + version}
+          alt=""
+          data-bg-scale={frame.scalePct}
+          data-bg-x={frame.posXPct}
+          data-bg-y={frame.posYPct}
+        />
+      </div>
+      <div className="between frame-tools">
+        <small>{t("frameHint")}</small>
+        <button className="quiet" onClick={() => adjustFrame({ ...defaults })}>
+          <RotateCcw />
+          {t("resetFrame")}
+        </button>
+      </div>
+      {(["scalePct", "posXPct", "posYPct"] as const).map((key) => (
+        <label key={key} className="frame-control">
+          {t(key)}
+          <input
+            type="range"
+            min={key === "scalePct" ? 100 : 0}
+            max={key === "scalePct" ? 250 : 100}
+            step={5}
+            name={key}
+            value={frame[key]}
+            onChange={(e) =>
+              adjustFrame({ ...frame, [key]: e.target.valueAsNumber })
+            }
+          />
+          <strong>{frame[key]}%</strong>
+        </label>
+      ))}
+    </div>
+  );
+}
+
+export function AppearanceView({
+  state,
+  lang,
+  run,
+  pending,
+  frame,
+  adjustFrame,
+}: ViewProps) {
   const t = translate(lang),
     appearance = state.settings.appearance,
     bg = appearance.background;
@@ -30,8 +134,34 @@ export function AppearanceView({ state, lang, run, pending }: ViewProps) {
       ? run("pickBackgroundImage")
       : change({ kind });
   const saving = pending.has("setAppearance");
+  const framing = bg.kind === "image" && bg.hasCustomImage;
+  const effects = sliders.map(([key, label, min, max, unit]) => (
+    <label key={key} className={framing ? "frame-control" : "slider-field"}>
+      <span>{t(label)}</span>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        disabled={saving || bg.kind === "none"}
+        value={draft[key]}
+        onChange={(e) => patch({ [key]: e.target.valueAsNumber })}
+        onPointerUp={(e) => {
+          if (e.currentTarget.valueAsNumber !== bg[key])
+            void change({ [key]: e.currentTarget.valueAsNumber });
+        }}
+        onKeyUp={(e) => {
+          if (e.currentTarget.valueAsNumber !== bg[key])
+            void change({ [key]: e.currentTarget.valueAsNumber });
+        }}
+      />
+      <strong>
+        {draft[key]}
+        {unit === "px" && lang === "ru" ? " пикс." : unit}
+      </strong>
+    </label>
+  ));
   return (
-    <div className="appearance-grid">
+    <div className="appearance-grid" data-framing={framing}>
       <section className="panel stack">
         <h2>{t("themes")}</h2>
         <div className="three themes">
@@ -84,6 +214,12 @@ export function AppearanceView({ state, lang, run, pending }: ViewProps) {
             </button>
           ))}
         </div>
+        {framing && (
+          <div className="stack image-effects">
+            <h2>{t("effects")}</h2>
+            {effects}
+          </div>
+        )}
       </section>
       <section className="panel stack background-card">
         <h2>{t("background")}</h2>
@@ -133,33 +269,16 @@ export function AppearanceView({ state, lang, run, pending }: ViewProps) {
             </button>
           </div>
         )}
-        {sliders.map(([key, label, min, max, unit]) => (
-          <label key={key} className="slider-field">
-            <span className="between">
-              {t(label)}
-              <strong>
-                {draft[key]}
-                {unit === "px" && lang === "ru" ? " пикс." : unit}
-              </strong>
-            </span>
-            <input
-              type="range"
-              min={min}
-              max={max}
-              disabled={saving || bg.kind === "none"}
-              value={draft[key]}
-              onChange={(e) => patch({ [key]: e.target.valueAsNumber })}
-              onPointerUp={(e) => {
-                if (e.currentTarget.valueAsNumber !== bg[key])
-                  void change({ [key]: e.currentTarget.valueAsNumber });
-              }}
-              onKeyUp={(e) => {
-                if (e.currentTarget.valueAsNumber !== bg[key])
-                  void change({ [key]: e.currentTarget.valueAsNumber });
-              }}
-            />
-          </label>
-        ))}
+        {framing ? (
+          <FrameEditor
+            frame={frame}
+            adjustFrame={adjustFrame}
+            lang={lang}
+            version={bg.imageVersion}
+          />
+        ) : (
+          effects
+        )}
         <small>{t("instant")}</small>
       </section>
     </div>

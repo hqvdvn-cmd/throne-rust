@@ -146,9 +146,10 @@ pub use subscriptions::{
     NodeSourceRecord, PinnedSsrfResolver, SubscriptionEntry, SubscriptionUserInfo,
     SystemDnsLookup, UiMode, ALLOWED_ACCENT_COLORS, ALLOWED_BACKGROUND_KINDS,
     ALLOWED_BACKGROUND_PRESETS, ALLOWED_THEME_PRESETS, APP_SETTINGS_FILE, MAX_BACKGROUND_BLUR_PX,
-    MAX_BACKGROUND_IMAGE_BYTES, MAX_BACKGROUND_OVERLAY_OPACITY, MAX_BACKGROUND_SURFACE_OPACITY,
-    MAX_CUSTOM_GROUPS, MAX_GROUP_NAME_CHARS, MAX_GROUP_NODE_SIGS, MAX_IMPORT_TEXT_BYTES,
-    MAX_SUBSCRIPTION_BYTES, MIN_BACKGROUND_SURFACE_OPACITY, NODE_SOURCES_FILE,
+    MAX_BACKGROUND_IMAGE_BYTES, MAX_BACKGROUND_OVERLAY_OPACITY, MAX_BACKGROUND_POS_PCT,
+    MAX_BACKGROUND_SCALE_PCT, MAX_BACKGROUND_SURFACE_OPACITY, MAX_CUSTOM_GROUPS,
+    MAX_GROUP_NAME_CHARS, MAX_GROUP_NODE_SIGS, MAX_IMPORT_TEXT_BYTES, MAX_SUBSCRIPTION_BYTES,
+    MIN_BACKGROUND_SCALE_PCT, MIN_BACKGROUND_SURFACE_OPACITY, NODE_SOURCES_FILE,
 };
 pub use system_proxy::{
     MemoryProxyRegistry, ProxyBackupFile, ProxyRegistryBackend, ProxyRegistrySnapshot,
@@ -160,7 +161,8 @@ pub use throne_db::{
     ThroneDbSummary, ThroneProcessInfo, ThroneVerificationSummary,
 };
 pub use vpn_controller::{
-    parse_log_line, strip_ansi_codes, LaunchedProcess, LogEntry, LogLevel, ManagedProcess,
-    ProcessLauncher, RealSingBoxLauncher, VpnConnectRequest, VpnController, VpnRuntimeSnapshot,
-    VpnState, LOG_RING_CAPACITY, TRAFFIC_HISTORY_CAPACITY,
+    is_tun_interface_conflict, parse_log_line, strip_ansi_codes, LaunchedProcess, LogEntry,
+    LogLevel, ManagedProcess, ProcessLauncher, RealSingBoxLauncher, VpnConnectRequest,
+    VpnController, VpnRuntimeSnapshot, VpnState, LOG_RING_CAPACITY, TRAFFIC_HISTORY_CAPACITY,
+    TUN_CONFLICT_HINT,
 };

@@ -1,5 +1,6 @@
 import { useState, type ReactElement } from "react";
 import { Plus, Trash2 } from "lucide-react";
+import { GroupEditor } from "./GroupEditor";
 import { Modal, Segments, Toggle } from "./Controls";
 import type { Lang, ServerNode, ViewProps } from "../types";
 import type { Run } from "../ipc";
@@ -7,11 +8,12 @@ import { translate } from "../i18n";
 type Props = { lang: Lang; run: Run };
 export function Membership({
   node,
+  onDismiss,
   state,
   run,
   lang,
   pending,
-}: ViewProps & { node: ServerNode }) {
+}: ViewProps & { node: ServerNode; onDismiss?: () => void }) {
   const t = translate(lang),
     [error, setError] = useState("");
   return (
@@ -19,14 +21,17 @@ export function Membership({
       lang={lang}
       title={t("membership")}
       description={node.name}
+      onDismiss={onDismiss}
       trigger={
-        <button
-          className="icon-btn compact"
-          onClick={() => setError("")}
-          aria-label={t("membership") + " · " + node.name}
-        >
-          <Plus />
-        </button>
+        onDismiss ? undefined : (
+          <button
+            className="icon-btn compact"
+            onClick={() => setError("")}
+            aria-label={t("membership") + " · " + node.name}
+          >
+            <Plus />
+          </button>
+        )
       }
     >
       {() => (
@@ -54,7 +59,17 @@ export function Membership({
               </div>
             );
           })}
-          {!state.groups.length && <p>{t("noGroups")}</p>}
+          <GroupEditor
+            lang={lang}
+            run={run}
+            nodeSigs={[node.configSig]}
+            trigger={
+              <button>
+                <Plus />
+                {t("newGroup")}
+              </button>
+            }
+          />
           {error && <p role="alert">{error}</p>}
         </>
       )}

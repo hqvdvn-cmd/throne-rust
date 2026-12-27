@@ -34,6 +34,7 @@ type Commands = {
   createGroup: { name: string; nodeSigs: string[] };
   renameGroup: Id & { name: string };
   deleteGroup: Id;
+  deleteNode: { configSig: string };
   setGroupNodes: Id & { nodeSigs: string[] };
   refreshSubscription: Id;
   deleteSubscription: Id & { removeNodes: boolean };

@@ -11,6 +11,9 @@ export type Background = {
   surfaceOpacity: number;
   hasCustomImage: boolean;
   imageVersion: number;
+  scalePct?: number;
+  posXPct?: number;
+  posYPct?: number;
 };
 export type Appearance = {
   themePreset: Theme;
@@ -49,7 +52,9 @@ export type ServerNode = {
   subscriptionName?: string;
   udpGrade?: "A" | "B" | "C" | "D" | "noUDP";
   dlMbps?: number;
-  httpsMs?: number;
+  httpsMs?: number | null;
+  httpsAvgMs?: number | null;
+  quickPingMs?: number | null;
   udpLossPct?: number;
   udpJitterMs?: number;
   alive?: boolean;
@@ -68,12 +73,15 @@ export type RoutingLayer = Record<RuleKey, string[]> & {
   priority: number;
   outbound: Outbound;
   valveSdrEnabled: boolean;
-  bypassLan: boolean;
+  bypassLan?: boolean;
   directDns?: string | null;
 };
 export type Routing = {
   defaultAction: "proxy" | "direct";
   layers: RoutingLayer[];
+  bypassLan?: boolean;
+  bypassLanAndValveInGlobal?: boolean;
+  directDns?: string;
 };
 export type EditableSettings = {
   uiMode: UiMode;
@@ -108,6 +116,7 @@ export type Vpn = {
   mixedPort: number;
   connectedSinceUtc: string | null;
   activeConnectionsCount: number;
+  activeNodeConfigSig?: string | null;
   activeNodeLabel: string | null;
   lastError: string | null;
   traffic: {
@@ -190,4 +199,10 @@ export type ViewProps = {
   layerId?: string;
   run: import("./ipc").Run;
   pending: ReadonlySet<string>;
+  frame: Frame;
+  adjustFrame: (frame: Frame) => void;
 };
+
+export type Frame = Required<
+  Pick<Background, "scalePct" | "posXPct" | "posYPct">
+>;

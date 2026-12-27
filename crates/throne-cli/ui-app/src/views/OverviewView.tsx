@@ -1,5 +1,8 @@
 import { useState } from "react";
 import {
+  Activity,
+  Plus,
+  SlidersHorizontal,
   ArrowDown,
   ArrowUp,
   Check,
@@ -18,9 +21,17 @@ import {
 } from "lucide-react";
 import { Modal, Segments, Toggle } from "../components/Controls";
 import { TrafficChart } from "../components/Charts";
-import { Fallback, RoutingView } from "./RoutingView";
+import { GroupEditor } from "../components/GroupEditor";
+import { useServerMenu } from "../components/ServerContextMenu";
+import {
+  activeServer,
+  fastestFirst,
+  latency,
+  testingServers,
+} from "../servers";
+import { Fallback, GlobalRouting, RoutingView } from "./RoutingView";
 import { translate, decimal, count } from "../i18n";
-import { byPriority } from "../routing";
+import { byPriority, routingDraft } from "../routing";
 import type { Profile, ViewProps } from "../types";
 
 export function OverviewView(props: ViewProps) {
@@ -37,9 +48,8 @@ export function OverviewView(props: ViewProps) {
       (c) => pending.has(c),
     );
   const selected = connected ? vpn.activeProfile : settings.selectedProfile;
-  const ordered = [...nodes].sort(
-    (a, b) => (a.httpsMs || Infinity) - (b.httpsMs || Infinity),
-  );
+  const ordered = [...nodes].sort(fastestFirst);
+  const { handlers, menu } = useServerMenu(props);
   const group =
     selected.kind === "group"
       ? groups.find((g) => g.id === selected.groupId)
@@ -48,21 +58,20 @@ export function OverviewView(props: ViewProps) {
     selected.kind === "singleNode"
       ? nodes.find((n) => n.configSig === selected.configSig)
       : undefined;
+  const active = activeServer(state);
   const best =
     group &&
     ordered.find(
-      (n) =>
-        group.nodeSigs.includes(n.configSig) && n.httpsMs && n.alive !== false,
+      (n) => group.nodeSigs.includes(n.configSig) && n.alive !== false,
     );
-  const active =
-    node ??
-    (connected ? nodes.find((n) => n.name === vpn.activeNodeLabel) : undefined);
+  const endpoint = active ?? node ?? best;
   const name =
     group?.name ??
+    active?.name ??
     node?.name ??
     (connected ? vpn.activeNodeLabel : null) ??
     t(selected.kind);
-  const ping = active?.httpsMs || best?.httpsMs;
+  const ping = latency(endpoint);
   const rate = (v: number) => decimal((v * 8) / 1e6, lang) + " " + t("mbps");
   const [tab, setTab] = useState<"servers" | "groups" | "profilesTab">(
     "servers",
@@ -95,6 +104,8 @@ export function OverviewView(props: ViewProps) {
               : profile.kind
         }
         className="quick-choice"
+        aria-haspopup={profile.kind === "singleNode" ? "menu" : undefined}
+        {...(profile.kind === "singleNode" ? handlers(profile.configSig) : {})}
         disabled={changing || disabled}
         aria-pressed={current}
         onClick={() => {
@@ -102,7 +113,7 @@ export function OverviewView(props: ViewProps) {
         }}
       >
         <Icon />
-        <strong>{name}</strong>
+        <strong title={name}>{name}</strong>
         {current && <Check />}
         <span>{detail}</span>
       </button>
@@ -110,6 +121,11 @@ export function OverviewView(props: ViewProps) {
   }
   const choices = ordered.filter((n) => n.alive !== false).slice(0, 5);
   if (node && !choices.includes(node)) choices.splice(0, 0, node);
+  const visible = choices.slice(0, 5);
+  const nodeSigs =
+    tab === "groups"
+      ? [...new Set(group ? group.nodeSigs : groups.flatMap((g) => g.nodeSigs))]
+      : (tab === "profilesTab" ? nodes : visible).map((n) => n.configSig);
   return (
     <div className="stack overview">
       <section className="panel connection">
@@ -134,11 +150,14 @@ export function OverviewView(props: ViewProps) {
             <div className="connection-copy">
               <h2 role="status">{t(status)}</h2>
               <div className="endpoint">
-                <strong>{name}</strong>
+                <strong title={name}>{name}</strong>
+                {endpoint?.region && (
+                  <span className="badge">{endpoint.region}</span>
+                )}
                 {!!ping && (
-                  <span title={t(active ? "ping" : "groupPing")}>
+                  <span title={t(!active && best ? "groupPing" : "ping")}>
                     <Signal />
-                    {!active && t("groupPing") + " "}
+                    {!active && best && t("groupPing") + " "}
                     {Math.round(ping)} {t("ms")}
                   </span>
                 )}
@@ -205,12 +224,15 @@ export function OverviewView(props: ViewProps) {
       </section>
       <div className="home-grid">
         <section className="panel stack home-layers">
-          <h2>
-            <Layers />
-            {t("layers")}
-          </h2>
+          <div className="layer-heading">
+            <h2>
+              <Layers />
+              {t("layers")}
+            </h2>
+            <small>{t("precedence")}</small>
+          </div>
           <div className="home-list">
-            {[...routing.layers].sort(byPriority).map((layer) => {
+            {[...routing.layers].sort(byPriority).map((layer, i) => {
               const label = t("editLayer") + " · " + layer.name;
               const gear = (
                 <button
@@ -228,6 +250,7 @@ export function OverviewView(props: ViewProps) {
               );
               return (
                 <div className="home-layer" key={layer.id}>
+                  <span className="rank">#{i + 1}</span>
                   <strong>{layer.name}</strong>
                   {settings.uiMode === "advanced" ? (
                     gear
@@ -266,6 +289,26 @@ export function OverviewView(props: ViewProps) {
             })}
             {!routing.layers.length && <p>{t("emptyLayers")}</p>}
           </div>
+          <Modal
+            lang={lang}
+            title={t("globalRouting")}
+            trigger={
+              <button className="global-trigger" disabled={routeBusy}>
+                <SlidersHorizontal />
+                {t("globalRouting")}
+              </button>
+            }
+          >
+            {(close) => (
+              <GlobalRouting
+                {...props}
+                close={() => {
+                  setChanged(true);
+                  close();
+                }}
+              />
+            )}
+          </Modal>
           <Fallback
             lang={lang}
             value={routing.defaultAction}
@@ -274,8 +317,8 @@ export function OverviewView(props: ViewProps) {
               if (
                 (
                   await run("saveRoutingLayers", {
+                    ...routingDraft(routing),
                     defaultAction,
-                    layers: routing.layers,
                   })
                 ).ok
               )
@@ -287,10 +330,20 @@ export function OverviewView(props: ViewProps) {
           )}
         </section>
         <section className="panel stack quick">
-          <h2>
-            <Server />
-            {t("quick")}
-          </h2>
+          <div className="between quick-head">
+            <h2>
+              <Server />
+              {t("quick")}
+            </h2>
+            <button
+              disabled={testingServers(props) || !nodeSigs.length}
+              aria-busy={busy.ping || pending.has("pingNodes")}
+              onClick={() => run("pingNodes", { nodeSigs })}
+            >
+              <Activity />
+              {t("ping")}
+            </button>
+          </div>
           <Segments
             label={t("quick")}
             current={tab}
@@ -301,27 +354,38 @@ export function OverviewView(props: ViewProps) {
               ["profilesTab", t("profilesTab")],
             ]}
           />
+          {tab === "groups" && (
+            <GroupEditor
+              lang={lang}
+              run={run}
+              trigger={
+                <button className="create-group">
+                  <Plus />
+                  {t("newGroup")}
+                </button>
+              }
+            />
+          )}
           <div className="quick-list">
             {tab === "servers" ? (
               choices.length ? (
-                choices
-                  .slice(0, 5)
-                  .map((n) =>
-                    choose(
-                      { kind: "singleNode", configSig: n.configSig },
-                      n.name,
-                      n.httpsMs
-                        ? Math.round(n.httpsMs) + " " + t("ms")
-                        : t("noPing"),
-                      Globe2,
-                    ),
-                  )
+                visible.map((n) =>
+                  choose(
+                    { kind: "singleNode", configSig: n.configSig },
+                    n.name,
+                    latency(n)
+                      ? Math.round(latency(n)!) + " " + t("ms")
+                      : t("noPing"),
+                    Globe2,
+                  ),
+                )
               ) : (
                 <p>{t(nodes.length ? "offline" : "noServers")}</p>
               )
             ) : tab === "groups" ? (
-              groups.length ? (
-                groups.map((g) =>
+              <>
+                {!groups.length && <p>{t("noGroups")}</p>}
+                {groups.map((g) =>
                   choose(
                     { kind: "group", groupId: g.id },
                     g.name,
@@ -329,10 +393,8 @@ export function OverviewView(props: ViewProps) {
                     Folder,
                     !g.nodeSigs.length,
                   ),
-                )
-              ) : (
-                <p>{t("noGroups")}</p>
-              )
+                )}
+              </>
             ) : (
               (
                 [
@@ -345,6 +407,7 @@ export function OverviewView(props: ViewProps) {
           </div>
         </section>
       </div>
+      {menu}
     </div>
   );
 }

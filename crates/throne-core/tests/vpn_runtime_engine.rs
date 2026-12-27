@@ -313,7 +313,7 @@ fn runtime_config_tun_enabled_adds_throne_tun_inbound_with_mtu_9000_and_strict_r
     assert_eq!(inbounds.len(), 2);
     let tun = inbounds.iter().find(|i| i["type"] == "tun").unwrap();
     assert_eq!(tun["tag"], "tun-in");
-    assert_eq!(tun["interface_name"], "throne-tun");
+    assert_eq!(tun["interface_name"], "throne-sdr-tun");
     assert_eq!(tun["address"], json!(["172.19.0.1/30"]));
     assert_eq!(tun["mtu"], 9000);
     assert_eq!(tun["auto_route"], true);
@@ -3046,13 +3046,16 @@ fn tun_route_exclude_address_never_bypasses_block_or_proxy_rules() {
         RoutingOverrides, SingBoxPreset, UdpStats,
     };
 
-    // Helper verifying no CIDR in list covers `ip`.
+    // Helper verifying no IPv4 CIDR in list covers `ip` (skips IPv6 exclusions like Tailscale ULA).
     let list_covers_ip = |cidrs: &[String], ip: &str| -> bool {
         let target = ip_to_u32(ip).unwrap();
-        cidrs.iter().any(|c| {
-            let (s, e) = cidr_to_range(c).unwrap();
-            target >= s && target <= e
-        })
+        cidrs
+            .iter()
+            .filter(|c| !c.contains(':'))
+            .any(|c| {
+                let (s, e) = cidr_to_range(c).unwrap();
+                target >= s && target <= e
+            })
     };
 
     // 1. Direct unit check of subtract_cidrs with overlapping block/proxy ranges.
@@ -5851,4 +5854,223 @@ fn r2_13_autostart_rejects_drive_remote_unknown_and_no_root_dir() {
         .unwrap();
         assert_eq!(ok, "\"C:\\Apps\\throne-sdr.exe\" --minimized");
     }
+}
+
+#[test]
+fn v4_tun_interface_conflict_hint_appended_on_startup_failure() {
+    use throne_core::{is_tun_interface_conflict, TUN_CONFLICT_HINT};
+
+    assert!(is_tun_interface_conflict(&[
+        "FATAL[0000] start service: start inbound/tun[tun-in]: configure tun interface: Cannot create a file when that file already exists.".to_string(),
+    ]));
+    assert!(is_tun_interface_conflict(&[
+        "ERROR configure tun interface: interface already exists".to_string(),
+    ]));
+    assert!(!is_tun_interface_conflict(&[
+        "FATAL[0000] listen tcp 127.0.0.1:9090: bind: address already in use".to_string(),
+    ]));
+
+    let tmp = TempDirGuard(unique_temp_dir("v4-tun-conflict"));
+    let launcher = Arc::new(MockProcessLauncher::crashing(
+        1,
+        "FATAL[0000] start service: start inbound/tun[tun-in]: configure tun interface: Cannot create a file when that file already exists.\n",
+    ));
+    let proxy = SystemProxyManager::with_backend(Arc::new(MemoryProxyRegistry::default()));
+    let controller = VpnController::with_dependencies(
+        launcher,
+        proxy,
+        Arc::new(|| true),
+        Duration::from_millis(40),
+        Duration::from_millis(50),
+    );
+
+    let live_cfg = make_live_config_with_clash(0, String::new(), true);
+    assert!(
+        live_cfg.active_node_config_sig.is_some(),
+        "live_config must carry primary active_node_config_sig"
+    );
+    let err = controller
+        .connect(VpnConnectRequest {
+            sing_box_exe: tmp.0.join("sing-box.exe"),
+            out_dir: tmp.0.clone(),
+            live_config: live_cfg,
+            tun_enabled: true,
+            system_proxy_enabled: false,
+            proxy_backup_path: None,
+        })
+        .unwrap_err();
+
+    let err_str = err.to_string();
+    assert!(
+        err_str.contains(TUN_CONFLICT_HINT),
+        "expected TUN conflict hint in error, got: {err_str}"
+    );
+    let snap = controller.snapshot();
+    assert!(
+        snap.last_error
+            .as_deref()
+            .is_some_and(|m| m.contains(TUN_CONFLICT_HINT)),
+        "snapshot.last_error must include TUN conflict hint: {:?}",
+        snap.last_error
+    );
+    assert_eq!(
+        snap.active_node_config_sig, None,
+        "active_node_config_sig must be cleared on connect failure"
+    );
+}
+
+#[test]
+fn v4_active_node_config_sig_lifecycle_and_legacy_deserialization() {
+    let tmp = TempDirGuard(unique_temp_dir("v4-active-sig"));
+    let cands = sample_candidates();
+    let target_sig = cands[1].config_sig.clone();
+
+    let single_cfg = build_live_sing_box_config(
+        &LiveConfigOptions {
+            profile: LiveProfile::SingleNode {
+                config_sig: target_sig.clone(),
+            },
+            tun_enabled: false,
+            mixed_port: 2080,
+            ..Default::default()
+        },
+        &cands,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        single_cfg.active_node_config_sig.as_deref(),
+        Some(target_sig.as_str())
+    );
+
+    let launcher = Arc::new(MockProcessLauncher::staying_alive("INFO started\n", ""));
+    let proxy = SystemProxyManager::with_backend(Arc::new(MemoryProxyRegistry::default()));
+    let controller = VpnController::with_dependencies(
+        launcher,
+        proxy,
+        Arc::new(|| false),
+        Duration::from_millis(30),
+        Duration::from_millis(50),
+    );
+    assert_eq!(controller.snapshot().active_node_config_sig, None);
+
+    let connected = controller
+        .connect(VpnConnectRequest {
+            sing_box_exe: tmp.0.join("sing-box.exe"),
+            out_dir: tmp.0.clone(),
+            live_config: single_cfg,
+            tun_enabled: false,
+            system_proxy_enabled: false,
+            proxy_backup_path: None,
+        })
+        .unwrap();
+    assert_eq!(connected.state, VpnState::Connected);
+    assert_eq!(
+        connected.active_node_config_sig.as_deref(),
+        Some(target_sig.as_str())
+    );
+    let snap_json = serde_json::to_value(&connected).unwrap();
+    assert_eq!(snap_json["activeNodeConfigSig"], target_sig);
+
+    let disconnected = controller.disconnect().unwrap();
+    assert_eq!(disconnected.state, VpnState::Disconnected);
+    assert_eq!(disconnected.active_node_config_sig, None);
+
+    // Legacy snapshot JSON missing `activeNodeConfigSig` must deserialize cleanly.
+    let mut legacy_json = snap_json;
+    legacy_json
+        .as_object_mut()
+        .unwrap()
+        .remove("activeNodeConfigSig");
+    let parsed_legacy: throne_core::VpnRuntimeSnapshot =
+        serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(parsed_legacy.active_node_config_sig, None);
+}
+
+#[test]
+fn v4_subscription_body_preserves_multi_relay_nodes_on_shared_endpoint() {
+    let proto = "vless";
+    let uuid_a = format!("{}-{}-{}-{}-{}", "11111111", "1111", "4111", "8111", "111111111111");
+    let uuid_b = format!("{}-{}-{}-{}-{}", "22222222", "2222", "4222", "8222", "222222222222");
+    let body = format!(
+        "{proto}://{uuid_a}@198.51.100.77:443?encryption=none&security=tls&sni=relay.example.com#Relay-FI\n\
+         {proto}://{uuid_b}@198.51.100.77:443?encryption=none&security=tls&sni=relay.example.com#Relay-DE\n\
+         {proto}://{uuid_a}@198.51.100.77:443?encryption=none&security=tls&sni=relay.example.com#Relay-FI-Dup\n"
+    );
+    let parsed = parse_subscription_body_bounded(body.as_bytes(), MAX_SUBSCRIPTION_BYTES).unwrap();
+    assert_eq!(
+        parsed.candidates.len(),
+        2,
+        "shared endpoint with distinct credentials must be preserved while exact config_sig dupes are removed"
+    );
+    assert_eq!(parsed.candidates[0].name, "Relay-FI");
+    assert_eq!(parsed.candidates[1].name, "Relay-DE");
+}
+
+#[test]
+fn v4_tailscale_bypass_in_proxy_override_tun_exclude_and_unpinned_direct_local() {
+    // 1. WinINET System Proxy bypass excludes Tailscale CGNAT 100.64.0.0/10 and *.ts.net
+    assert!(DEFAULT_PROXY_OVERRIDE.contains("100.64.*;"));
+    assert!(DEFAULT_PROXY_OVERRIDE.contains("100.122.*;"));
+    assert!(DEFAULT_PROXY_OVERRIDE.contains("100.127.*;"));
+    assert!(DEFAULT_PROXY_OVERRIDE.contains("*.ts.net;"));
+    assert!(!DEFAULT_PROXY_OVERRIDE.contains("100.63.*;"));
+    assert!(!DEFAULT_PROXY_OVERRIDE.contains("100.128.*;"));
+    assert!(DEFAULT_PROXY_OVERRIDE.len() < 1024);
+
+    // 2. Live sing-box config with physical NIC excludes 100.64.0.0/10 in TUN and routes
+    // Tailscale CIDRs via unpinned `direct-local` (no `bind_interface`)
+    let cands = sample_candidates();
+    let opts = LiveConfigOptions {
+        profile: LiveProfile::Gaming,
+        tun_enabled: true,
+        default_interface: Some("Ethernet".to_string()),
+        ..Default::default()
+    };
+    let generated = build_live_sing_box_config(&opts, &cands, None).unwrap();
+
+    let tun = generated.config["inbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "tun")
+        .unwrap();
+    let excludes: Vec<&str> = tun["route_exclude_address"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        excludes.contains(&"100.64.0.0/10"),
+        "TUN route_exclude_address must exclude Tailscale CGNAT 100.64.0.0/10, got {excludes:?}"
+    );
+    assert!(
+        excludes.contains(&"fd7a:115c:a1e0::/48"),
+        "TUN route_exclude_address must exclude Tailscale ULA IPv6 fd7a:115c:a1e0::/48, got {excludes:?}"
+    );
+
+    let outbounds = generated.config["outbounds"].as_array().unwrap();
+    let direct = outbounds.iter().find(|o| o["tag"] == "direct").unwrap();
+    assert_eq!(direct["bind_interface"], "Ethernet");
+    let direct_local = outbounds.iter().find(|o| o["tag"] == "direct-local").unwrap();
+    assert_eq!(direct_local["type"], "direct");
+    assert!(
+        direct_local.get("bind_interface").is_none(),
+        "direct-local must NOT pin bind_interface to Ethernet"
+    );
+
+    let rules = generated.config["route"]["rules"].as_array().unwrap();
+    let ts_rule = rules
+        .iter()
+        .find(|r| r.get("outbound").and_then(|v| v.as_str()) == Some("direct-local"))
+        .expect("expected direct-local route rule for Tailscale CIDRs");
+    let cidrs: Vec<&str> = ts_rule["ip_cidr"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(cidrs.contains(&"100.64.0.0/10"));
+    assert!(cidrs.contains(&"fd7a:115c:a1e0::/48"));
 }

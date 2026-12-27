@@ -2,57 +2,161 @@
 
 # throne-rust
 
-Standalone Windows VPN client, native system tray, and CLI written in Rust for `sing-box` 1.14+ and Valve SDR L3 bypass.
+Windows VPN desktop client, native Win32 system tray, and CLI written in Rust for `sing-box` 1.14+.
 
-`throne-sdr.exe` (~8 MB) embeds its React + Tailwind + Radix desktop interface and Win32 tray host in one binary with no Node.js, VBS, or external runtime dependencies beyond Windows WebView2 and a local `sing-box.exe`.
+`throne-sdr.exe` packs its React + Tailwind + Radix UI and Win32 tray host into one ~8 MB executable with no Node.js or VBS runtime. It keeps Valve SDR game traffic (`CS2`, `Dota 2`, `Deadlock`), LAN subnets, and Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`) direct while routing Discord and everything else through your proxy servers.
 
-## What it does
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/overview-en-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/overview-en-light.png">
+    <img src="./docs/screenshots/overview-en-dark.png" width="100%" alt="throne-rust desktop UI: VPN status, live traffic graph, routing layers, and quick server picker">
+  </picture>
+</p>
 
-- **Six proxy protocols:** `VLESS`, `Hysteria2`, `Trojan`, `Shadowsocks`, `VMess`, and `TUIC` with shared validation (`validate_raw_profile`), URI/Base64 import, clipboard auto-detect (`importFromClipboard`), and `Throne` SQLite DB import.
-- **Subscriptions and custom groups:** HTTPS subscription fetch with DNS-pinned SSRF protection, `subscription-userinfo` traffic/expiry parsing, full server list, and user-defined groups spanning multiple subscriptions.
-- **Composite multi-layer routing (`sing-box 1.14+`):** toggleable routing layers (`Default`, `Direct`, `Block`, `SingleNode`, or `Group` targets) for domains, domain suffixes, CIDRs, `.exe` process names, and Valve SDR L3 bypass, plus `allowLan` guarded by a `logical AND` reject rule.
-- **Lite and Advanced UI modes:** opens in a 3-screen `Lite` mode (VPN, Servers, Settings with layer switches) and switches to a 5-screen `Advanced` mode (+ Routing editor and live Logs/Connections). Six themes, six accents, custom local background image (magic-byte validated, `<= 15 MiB`), EN/RU.
-- **Live VPN engine and hardened Win32 tray:** runs `sing-box.exe` inside a `KILL_ON_JOB_CLOSE` Windows Job Object, recovers stale WinINET proxy backups on startup, exposes quick URL ping (`pingNodes`) and isolated benchmarks (`bench` / `hourly`), and updates a 5-state tray icon from the same process.
-- **Strict WebView2 CSP:** serves embedded assets from `throne://localhost/` with `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`, no inline scripts or styles, DevTools disabled in release builds.
+---
 
-## Build on Windows
+## Install (For Humans)
 
-Requires stable Rust (MSVC toolchain + Visual Studio C++ Build Tools) and Node.js 22+ only if rebuilding the frontend bundle (`crates/throne-cli/ui-dist/` is already committed).
+### 1. Prerequisites
+
+- **Windows 10 / 11** (x64) with built-in Microsoft Edge WebView2.
+- **[`sing-box.exe` 1.14+](https://github.com/SagerNet/sing-box/releases)** (`sing-box-*-windows-amd64.zip`).
+- **Rust stable (MSVC)** + Visual Studio C++ Build Tools (needed to compile `throne-sdr.exe` from source). Node.js is **not** needed unless you edit the frontend, because `crates/throne-cli/ui-dist/` is already built and committed.
+
+### 2. Build `throne-sdr.exe`
 
 ```powershell
-# Optional: rebuild frontend bundle
-Set-Location crates\throne-cli\ui-app
-npm ci
-npm run build
-Set-Location ..\..\..
+git clone https://github.com/hqvdvn-cmd/throne-rust.git
+cd throne-rust
 
-# Test and build single Windows executable
 $env:RUSTFLAGS = "-D warnings"
-cargo test --workspace
 cargo build --release --bin throne-sdr
 ```
 
-The release binary is written to `target\release\throne-sdr.exe` (or `$env:CARGO_TARGET_DIR\release\throne-sdr.exe`).
+Copy `target\release\throne-sdr.exe` into any writable local folder (for example `C:\Tools\throne-rust\`), and put `sing-box.exe` next to it at `runtime\sing-box.exe`:
 
-## First run
-
-1. Place `throne-sdr.exe` in a writable local folder.
-2. Place `sing-box.exe` (1.14+) in `runtime\sing-box.exe` next to `throne-sdr.exe` or on `PATH`.
-3. Start `.\throne-sdr.exe` to open the desktop window, or run CLI checks first:
-
-```powershell
-Copy-Item examples/nodes.example.txt generated/nodes.txt
-Copy-Item examples/routing.example.json routing.config.json
-.\throne-sdr.exe doctor
+```text
+C:\Tools\throne-rust\
+├── throne-sdr.exe
+└── runtime\
+    └── sing-box.exe
 ```
 
-CLI subcommands include `doctor`, `status`, `bench`, `generate`, `hourly`, `update-sdr`, `throne`, `all`, and `check-leaks`. Run `.\throne-sdr.exe --help` for flags and environment variables (`THRONE_SDR_INPUT`, `THRONE_SDR_CONFIG`, `THRONE_SDR_OUT`, `THRONE_SDR_SINGBOX`, `THRONE_SDR_INTERFACE`).
+### 3. First Launch
 
-## Security and data boundaries
+1. Double-click `throne-sdr.exe`.
+2. Open **Servers** and click **Paste from clipboard** (or **+ Add**) to import a subscription URL, proxy URI list (`VLESS`, `Hysteria2`, `Trojan`, `Shadowsocks`, `VMess`, `TUIC`), or an existing Throne SQLite DB.
+3. Click **Ping** to measure latency, pick a server or create a custom group under **My groups**, and switch back to **VPN**.
+4. Toggle **System proxy** and/or **TUN** (click **Run as admin** if TUN needs UAC elevation), then press the power button.
 
-- Keep `nodes.txt`, `app-settings.json`, generated configs, and logs private (ignored in `.gitignore`). UI snapshots and logs redact proxy URIs, UUIDs, tokens, and common local paths.
-- Run `.\throne-sdr.exe check-leaks --root . --json` before committing or sharing a source tree.
-- Earlier Node.js v1 CLI history is preserved under tag `v1-node`.
+---
+
+## Agent Install Guide (For Coding Agents)
+
+Give this repository URL to an AI coding agent (Claude Code, Codex, Antigravity, Cursor) and point it to this section to install, verify, and configure `throne-rust` autonomously on Windows.
+
+```yaml
+target_os: windows-x64
+binary_name: throne-sdr.exe
+sing_box_min_version: "1.14.0"
+frontend_prebuilt: true # crates/throne-cli/ui-dist/ is committed; Node 22+ is only needed when editing ui-app/
+```
+
+### Deterministic Agent Procedure
+
+1. **Check toolchain:**
+   ```powershell
+   rustc --version
+   cargo --version
+   ```
+   If Rust MSVC is missing, ask the user before installing `rustup` + Visual Studio C++ Build Tools.
+2. **Clone and verify tests + leak guard:**
+   ```powershell
+   git clone https://github.com/hqvdvn-cmd/throne-rust.git
+   Set-Location throne-rust
+   $env:RUSTFLAGS = "-D warnings"
+   cargo test --workspace
+   cargo build --release --bin throne-sdr
+   ```
+3. **Prepare runtime directory (never inside the git working tree if the user plans to push):**
+   ```powershell
+   $appDir = "C:\Tools\throne-rust"
+   New-Item -ItemType Directory -Force "$appDir\runtime", "$appDir\generated" | Out-Null
+   Copy-Item "target\release\throne-sdr.exe" "$appDir\throne-sdr.exe" -Force
+   ```
+   Locate an existing `sing-box.exe` (1.14+) on the host or download the official Windows amd64 release from `https://github.com/SagerNet/sing-box/releases` into `$appDir\runtime\sing-box.exe`.
+4. **Verify health via JSON CLI:**
+   ```powershell
+   & "$appDir\throne-sdr.exe" doctor --json
+   ```
+   Confirm `sing-box` is `OK` and check whether `generated\valve-sdr.srs` exists. To refresh Valve SDR CIDRs on a machine with internet access, run:
+   ```powershell
+   & "$appDir\throne-sdr.exe" update-sdr
+   ```
+5. **Optional frontend rebuild (only if editing `crates/throne-cli/ui-app/`):**
+   ```powershell
+   Set-Location crates\throne-cli\ui-app
+   npm ci
+   npm run build
+   Set-Location ..\..\..
+   cargo build --release --bin throne-sdr
+   ```
+6. **Hard safety boundaries for agents:**
+   - Never commit `nodes.txt`, `app-settings.json`, `runtime-config.json`, `node-sources.json`, or log files.
+   - Never echo proxy URIs, UUIDs, Reality keys, or subscription URLs into chat or git history.
+   - Before any commit or PR, run `.\target\release\throne-sdr.exe check-leaks --root . --json` and confirm `"findings": []`.
+   - Do not kill an active VPN process or modify Windows WinINET registry keys directly; let `throne-sdr.exe` manage its own backup/restore lifecycle.
+
+---
+
+## Interface
+
+### Servers, Subscriptions, Groups, and Right-Click Menu
+
+Expand **Subscriptions** or **My groups** directly in the left rail (available in both `Lite` and `Advanced` modes), filter or ping any scope, and right-click any row to connect, disconnect, ping a single server, manage group membership, or remove it.
+
+<p align="center">
+  <img src="./docs/screenshots/servers-en-dark.png" width="100%" alt="Servers screen with expandable Subscriptions and My groups rail and custom right-click menu">
+</p>
+
+### Themes and Custom Background Framing
+
+Switch between 6 themes (`Obsidian`, `Midnight`, `Nord`, `Mocha`, `Daylight`, `Paper`) and 6 accent colors, or load a local PNG/JPEG/WEBP background (`<= 15 MiB`, validated by magic bytes) with interactive 16:10 drag-to-pan framing, zoom (`100–250%`), blur, dimming, and panel opacity.
+
+<p align="center">
+  <img src="./docs/screenshots/appearance-en-dark.png" width="100%" alt="Appearance screen with 6 themes, 6 accents, 16:10 background framing preview, and effect sliders">
+</p>
+
+---
+
+## Architecture and Safety Boundaries
+
+- **Protocols:** `VLESS`, `Hysteria2`, `Trojan`, `Shadowsocks`, `VMess`, and `TUIC` parsed with shared raw profile validation (`validate_raw_profile`), deduplicated by `config_sig` (so multi-relay subscriptions sharing entry IPs keep all servers).
+- **Multi-layer routing (`sing-box 1.14+`):** each layer targets one action (`Via VPN`, `Direct`, or `Block`) for domains, suffixes, CIDRs, and `.exe` processes. `Block` rules always run before route rules; within the same tier, higher layers win and the editor flags duplicates inline. Global LAN bypass and Direct DNS live in **Global routing**.
+- **LAN, Valve SDR, and Tailscale coexistence:** TUN uses interface `throne-sdr-tun` (avoiding collision with legacy Throne's `throne-tun`). When LAN bypass is active, RFC 1918 subnets plus Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`) are excluded from WinINET system proxy, excluded from TUN routes, and routed via an unpinned `direct-local` outbound so local Tailscale apps stay reachable while VPN is connected.
+- **Process and proxy lifecycle:** `sing-box.exe` runs inside a Windows `KILL_ON_JOB_CLOSE` Job Object so no orphan tunnel survives a crash. WinINET proxy settings are backed up before activation and recovered automatically on startup if the prior session terminated unexpectedly.
+- **WebView2 hardening:** embedded assets are served over `throne://localhost/` with `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`, zero inline styles/scripts, and DevTools disabled in release builds.
+
+---
+
+## CLI Subcommands
+
+| Command | Purpose |
+|---|---|
+| `throne-sdr.exe` | Launch desktop window + Win32 tray host |
+| `throne-sdr.exe doctor [--json]` | Check runtime files, `sing-box`, routing config, nodes, NIC, and Valve SDR |
+| `throne-sdr.exe status` | Print current benchmark/hourly health summary |
+| `throne-sdr.exe bench` | Run isolated multi-node HTTPS/download/UDP benchmark |
+| `throne-sdr.exe hourly` | Run scheduled health check and update history |
+| `throne-sdr.exe update-sdr` | Refresh Valve SDR CIDRs and compile `valve-sdr.srs` |
+| `throne-sdr.exe generate` | Export standalone Gaming and Work `sing-box` configs |
+| `throne-sdr.exe throne` | Populate a legacy `Throne` SQLite database |
+| `throne-sdr.exe check-leaks [--root .] [--json]` | Scan a repository for leaked proxy URIs, tokens, or local user paths |
+
+Environment overrides: `THRONE_SDR_INPUT`, `THRONE_SDR_CONFIG`, `THRONE_SDR_OUT`, `THRONE_SDR_SINGBOX`, `THRONE_SDR_INTERFACE`. Run `.\throne-sdr.exe --help` for full flags.
+
+Previous Node.js v1 CLI history is preserved under tag [`v1-node`](https://github.com/hqvdvn-cmd/throne-rust/tree/v1-node).
 
 ## License
 

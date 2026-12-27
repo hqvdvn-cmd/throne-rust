@@ -26,6 +26,8 @@ use crate::system_proxy::SystemProxyManager;
 
 pub const LOG_RING_CAPACITY: usize = 2000;
 pub const TRAFFIC_HISTORY_CAPACITY: usize = 60;
+pub const TUN_CONFLICT_HINT: &str =
+    " (TUN interface is already in use by another VPN client such as Throne; disconnect it or disable TUN.)";
 const DEFAULT_STARTUP_GRACE: Duration = Duration::from_millis(450);
 const DEFAULT_STATS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_LOG_MESSAGE_CHARS: usize = 2048;
@@ -79,6 +81,8 @@ pub struct VpnRuntimeSnapshot {
     pub traffic_history: Vec<(u64, u64)>,
     pub active_connections_count: usize,
     pub active_node_label: Option<String>,
+    #[serde(default)]
+    pub active_node_config_sig: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -519,6 +523,7 @@ impl VpnController {
             traffic_history: Vec::new(),
             active_connections_count: 0,
             active_node_label: None,
+            active_node_config_sig: None,
             last_error: None,
         };
         Self {
@@ -756,6 +761,7 @@ impl VpnController {
             guard.snapshot.traffic_history.clear();
             guard.snapshot.active_connections_count = 0;
             guard.snapshot.active_node_label = Some(safe_label);
+            guard.snapshot.active_node_config_sig = req.live_config.active_node_config_sig.clone();
             guard.snapshot.last_error = None;
             guard.connections.clear();
             guard.clash_client = None;
@@ -914,12 +920,15 @@ impl VpnController {
                     .rev()
                     .find(|l| !l.trim().is_empty())
                     .cloned();
-                let msg = match last_err {
+                let mut msg = match last_err {
                     Some(detail) => redact_public_text(&format!(
                         "sing-box exited during startup (code {code}): {detail}"
                     )),
                     None => format!("sing-box exited during startup (code {code})"),
                 };
+                if is_tun_interface_conflict(&raw_lines) {
+                    msg.push_str(TUN_CONFLICT_HINT);
+                }
                 self.record_connect_failure(&msg);
                 return Err(CoreError::Process(msg));
             }
@@ -1031,6 +1040,7 @@ impl VpnController {
             guard.snapshot.traffic.up_bps = 0;
             guard.snapshot.traffic.down_bps = 0;
             guard.snapshot.active_connections_count = 0;
+            guard.snapshot.active_node_config_sig = None;
             guard.connections.clear();
             guard.clash_client = None;
             return Ok(guard.snapshot.clone());
@@ -1098,6 +1108,7 @@ impl VpnController {
             guard.snapshot.traffic.up_bps = 0;
             guard.snapshot.traffic.down_bps = 0;
             guard.snapshot.active_connections_count = 0;
+            guard.snapshot.active_node_config_sig = None;
             guard.connections.clear();
             guard.clash_client = None;
             guard.snapshot.clone()
@@ -1161,6 +1172,7 @@ impl VpnController {
         guard.snapshot.state = VpnState::Disconnected;
         guard.snapshot.system_proxy_enabled = false;
         guard.snapshot.connected_since_utc = None;
+        guard.snapshot.active_node_config_sig = None;
         guard.clash_client = None;
     }
 
@@ -1170,6 +1182,7 @@ impl VpnController {
         guard.snapshot.state = VpnState::Error(redacted.clone());
         guard.snapshot.system_proxy_enabled = false;
         guard.snapshot.connected_since_utc = None;
+        guard.snapshot.active_node_config_sig = None;
         guard.snapshot.last_error = Some(redacted.clone());
         guard.clash_client = None;
         drop(guard);
@@ -1188,6 +1201,15 @@ fn sanitize_live_connection(mut conn: LiveConnection) -> LiveConnection {
     conn.rule = redact_secrets_preserving_local_diagnostics(&conn.rule);
     conn.chain = redact_secrets_preserving_local_diagnostics(&conn.chain);
     conn
+}
+
+/// Detect when `sing-box` fails during TUN startup because the TUN interface name
+/// is already occupied by another VPN client (such as legacy Throne).
+pub fn is_tun_interface_conflict(stderr_lines: &[String]) -> bool {
+    let joined = stderr_lines.join("\n").to_ascii_lowercase();
+    joined.contains("configure tun interface")
+        && (joined.contains("already exists")
+            || joined.contains("cannot create a file when that file already exists"))
 }
 
 fn is_clash_api_port_conflict(stderr_lines: &[String], clash_port: u16) -> bool {
@@ -1299,6 +1321,7 @@ fn spawn_stats_poller(
                         guard.snapshot.traffic.up_bps = 0;
                         guard.snapshot.traffic.down_bps = 0;
                         guard.snapshot.active_connections_count = 0;
+                        guard.snapshot.active_node_config_sig = None;
                         guard.snapshot.last_error = Some(msg.clone());
                         guard.connections.clear();
                         guard.clash_client = None;

@@ -24,7 +24,8 @@ use throne_core::{
     import_nodes_from_text, import_nodes_from_throne_db_with_sigs,
     is_symlink_or_reparse_point_metadata, is_unc_or_network_path, load_app_settings,
     load_node_sources, load_routing_config, mask_subscription_url, merge_routing_config,
-    normalize_subscription_ids, open_local_regular_file_verified, parse_proxy_uri_list,
+    normalize_direct_dns, normalize_subscription_ids, open_local_regular_file_verified,
+    parse_proxy_uri_list,
     quick_ping_nodes, quick_ping_nodes_with_runner, redact_public_text,
     redact_secrets_preserving_local_diagnostics, reject_reparse_points_in_existing_ancestors,
     reject_reparse_points_in_path_components, relaunch_elevated, remove_nodes_by_config_sigs,
@@ -230,6 +231,12 @@ pub struct PartialBackgroundSettings {
     pub overlay_opacity: Option<u8>,
     #[serde(default)]
     pub surface_opacity: Option<u8>,
+    #[serde(default, alias = "imageScale")]
+    pub scale_pct: Option<u16>,
+    #[serde(default, alias = "imagePosX")]
+    pub pos_x_pct: Option<u8>,
+    #[serde(default, alias = "imagePosY")]
+    pub pos_y_pct: Option<u8>,
 }
 
 /// Partial appearance update accepted by `setAppearance`.
@@ -460,6 +467,10 @@ pub enum IpcCommand {
     DeleteGroup {
         id: String,
     },
+    DeleteNode {
+        #[serde(rename = "configSig", alias = "config_sig")]
+        config_sig: String,
+    },
     SetGroupNodes {
         id: String,
         #[serde(rename = "nodeSigs")]
@@ -523,6 +534,10 @@ pub enum IpcCommand {
         #[serde(rename = "defaultAction")]
         default_action: DefaultRouteAction,
         layers: Vec<RoutingLayer>,
+        #[serde(default, rename = "bypassLan")]
+        bypass_lan: Option<bool>,
+        #[serde(default, rename = "directDns")]
+        direct_dns: Option<String>,
     },
     ToggleRoutingLayer {
         id: String,
@@ -547,6 +562,7 @@ impl IpcCommand {
                 | IpcCommand::UpdateValveSdr
                 | IpcCommand::FetchSubscription { .. }
                 | IpcCommand::RefreshSubscription { .. }
+                | IpcCommand::DeleteNode { .. }
                 | IpcCommand::ImportNodesText { .. }
                 | IpcCommand::ImportFromClipboard
                 | IpcCommand::ImportThroneDb { .. }
@@ -880,6 +896,18 @@ pub fn parse_ipc_envelope(raw: &str) -> std::result::Result<IpcEnvelope, (String
             let p: P = serde_json::from_value(payload).map_err(map_payload_err)?;
             IpcCommand::DeleteGroup { id: p.id }
         }
+        "deleteNode" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                #[serde(alias = "config_sig")]
+                config_sig: String,
+            }
+            let p: P = serde_json::from_value(payload).map_err(map_payload_err)?;
+            IpcCommand::DeleteNode {
+                config_sig: p.config_sig,
+            }
+        }
         "setGroupNodes" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -1030,11 +1058,17 @@ pub fn parse_ipc_envelope(raw: &str) -> std::result::Result<IpcEnvelope, (String
                 #[serde(default)]
                 default_action: DefaultRouteAction,
                 layers: Vec<RoutingLayer>,
+                #[serde(default)]
+                bypass_lan: Option<bool>,
+                #[serde(default)]
+                direct_dns: Option<String>,
             }
             let p: P = serde_json::from_value(payload).map_err(map_payload_err)?;
             IpcCommand::SaveRoutingLayers {
                 default_action: p.default_action,
                 layers: p.layers,
+                bypass_lan: p.bypass_lan,
+                direct_dns: p.direct_dns,
             }
         }
         "toggleRoutingLayer" => {
@@ -1836,16 +1870,28 @@ impl AppService {
         })
     }
 
-    /// Return the set of `config_sig` values produced by parsing `raw` with the exact same
-    /// `ParseOptions::default()` (including endpoint deduplication) and `to_sing_box_outbound`
-    /// conversion checks that `connect` uses.
+    /// Return the set of `config_sig` values produced by parsing `raw` with
+    /// `dedupe_by_endpoint = false` (preserving multi-relay nodes sharing an ingress `host:port`),
+    /// strict non-empty `config_sig` deduplication, and `to_sing_box_outbound` conversion checks
+    /// matching `load_candidates()` and `connect`.
     fn live_valid_sigs_from_text(raw: &str) -> HashSet<String> {
-        parse_proxy_uri_list(raw, ParseOptions::default())
-            .candidates
-            .into_iter()
-            .filter(|c| !c.config_sig.is_empty() && to_sing_box_outbound(&c.raw, "check").is_some())
-            .map(|c| c.config_sig)
-            .collect()
+        let mut seen = HashSet::new();
+        parse_proxy_uri_list(
+            raw,
+            ParseOptions {
+                dedupe_by_endpoint: false,
+                ..ParseOptions::default()
+            },
+        )
+        .candidates
+        .into_iter()
+        .filter(|c| {
+            !c.config_sig.is_empty()
+                && seen.insert(c.config_sig.clone())
+                && to_sing_box_outbound(&c.raw, "check").is_some()
+        })
+        .map(|c| c.config_sig)
+        .collect()
     }
 
     /// Return the set of `config_sig` values currently present in the active node source that
@@ -2038,7 +2084,18 @@ impl AppService {
         let Ok(raw) = fs::read_to_string(&path) else {
             return Vec::new();
         };
-        parse_proxy_uri_list(&raw, ParseOptions::default()).candidates
+        let mut seen_sigs = HashSet::new();
+        parse_proxy_uri_list(
+            &raw,
+            ParseOptions {
+                dedupe_by_endpoint: false,
+                ..ParseOptions::default()
+            },
+        )
+        .candidates
+        .into_iter()
+        .filter(|c| !c.config_sig.is_empty() && seen_sigs.insert(c.config_sig.clone()))
+        .collect()
     }
 
     fn load_latest_benchmark(&self) -> Option<BenchmarkReport> {
@@ -2124,18 +2181,27 @@ impl AppService {
                     .get(c.config_sig.as_str())
                     .copied()
                     .or_else(|| bench_by_id.get(&c.id).copied());
+                let inferred_region = infer_region_from_node_name(&clean_name);
                 let mut row = if let Some(b) = matched_bench {
                     let udp_loss = if b.udp.sent > 0 {
                         Some(b.udp.loss_pct)
                     } else {
                         None
                     };
+                    let region = {
+                        let r = redact_public_text(&b.exit_country);
+                        if r.trim().is_empty() {
+                            inferred_region.clone()
+                        } else {
+                            r
+                        }
+                    };
                     UiNodeRow {
                         id: c.id,
                         config_sig: c.config_sig.clone(),
                         protocol: c.protocol,
                         name: clean_name,
-                        region: redact_public_text(&b.exit_country),
+                        region,
                         source_kind,
                         subscription_id,
                         subscription_name,
@@ -2147,12 +2213,20 @@ impl AppService {
                         alive: Some(b.alive),
                     }
                 } else if let Some(s) = status_by_id.get(&c.id) {
+                    let region = {
+                        let r = redact_public_text(&s.exit_country);
+                        if r.trim().is_empty() {
+                            inferred_region.clone()
+                        } else {
+                            r
+                        }
+                    };
                     UiNodeRow {
                         id: c.id,
                         config_sig: c.config_sig.clone(),
                         protocol: c.protocol,
                         name: clean_name,
-                        region: redact_public_text(&s.exit_country),
+                        region,
                         source_kind,
                         subscription_id,
                         subscription_name,
@@ -2169,7 +2243,7 @@ impl AppService {
                         config_sig: c.config_sig.clone(),
                         protocol: c.protocol,
                         name: clean_name,
-                        region: String::new(),
+                        region: inferred_region,
                         source_kind,
                         subscription_id,
                         subscription_name,
@@ -2724,6 +2798,20 @@ impl AppService {
                     effects: CommandEffects::default(),
                 },
             },
+            IpcCommand::DeleteNode { config_sig } => match self.delete_node(&config_sig) {
+                Ok(state) => CommandOutcome {
+                    reply: IpcReply::ok(id, serde_json::to_value(state).unwrap_or_default()),
+                    effects: CommandEffects {
+                        quit_app: false,
+                        refresh_tray: true,
+                        broadcast_state: true,
+                    },
+                },
+                Err(e) => CommandOutcome {
+                    reply: IpcReply::err(id, e),
+                    effects: CommandEffects::default(),
+                },
+            },
             IpcCommand::SetGroupNodes {
                 id: group_id,
                 node_sigs,
@@ -3069,7 +3157,14 @@ impl AppService {
             IpcCommand::SaveRoutingLayers {
                 default_action,
                 layers,
-            } => match self.save_routing_layers(default_action, layers) {
+                bypass_lan,
+                direct_dns,
+            } => match self.save_routing_layers_with_globals(
+                default_action,
+                layers,
+                bypass_lan,
+                direct_dns,
+            ) {
                 Ok((routing, state)) => CommandOutcome {
                     reply: IpcReply::ok(
                         id,
@@ -4410,6 +4505,199 @@ impl AppService {
         Ok(self.full_state())
     }
 
+    /// Delete a single node by `config_sig` from local `nodes.txt`, `node_sources`, and custom
+    /// groups, resetting `selected_profile` to `AutoSelector` if that node was selected.
+    ///
+    /// Serializes against VPN lifecycle transitions (`vpn_lifecycle_lock -> nodes_lock`),
+    /// rejects active/connecting nodes (`NODE_ACTIVE`), rejects deletion when an external
+    /// `nodesPath` is active (`EXTERNAL_NODES_SOURCE`), rejects breaking enabled `SingleNode` /
+    /// `Group` routing layers (`LAYER_DEPENDENCY`), and rolls back prior file writes if a
+    /// subsequent persistence step fails.
+    pub fn delete_node(&self, config_sig: &str) -> std::result::Result<AppStatePayload, ServiceError> {
+        // Strict global lock order: `vpn_lifecycle_lock -> nodes_lock -> node_sources / settings`.
+        let _lifecycle_guard = self.vpn_lifecycle_lock.lock().unwrap();
+        let _nodes_guard = self.nodes_lock.lock().unwrap();
+
+        let sig = config_sig.trim();
+        if sig.is_empty() || sig.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(ServiceError::new(
+                "INVALID_ARGUMENT",
+                "Node configSig cannot be empty or invalid.",
+            ));
+        }
+
+        // Refuse to delete any server that is or could be actively used by an in-flight VPN
+        // connection (SingleNode, active Group member, or any node while an automatic urltest
+        // profile such as Gaming/Work/AutoSelector is connected/connecting).
+        let current_settings = self.settings_snapshot();
+        let vpn_snap = self.controller.snapshot();
+        let vpn_in_flight = matches!(
+            vpn_snap.state,
+            VpnState::Connected | VpnState::Connecting | VpnState::Stopping
+        );
+        let is_active_node = vpn_in_flight
+            && (vpn_snap.active_node_config_sig.as_deref() == Some(sig)
+                || match &vpn_snap.active_profile {
+                    LiveProfile::SingleNode { config_sig } => config_sig == sig,
+                    LiveProfile::Group { group_id } => current_settings
+                        .groups
+                        .iter()
+                        .find(|g| g.id == *group_id)
+                        .is_some_and(|g| g.node_sigs.iter().any(|s| s == sig)),
+                    LiveProfile::Gaming | LiveProfile::Work | LiveProfile::AutoSelector => true,
+                });
+        if is_active_node {
+            return Err(ServiceError::new(
+                "NODE_ACTIVE",
+                "Cannot delete this server while VPN is connected or connecting to it. Disconnect first.",
+            ));
+        }
+
+        // Check configured `nodesPath` directly BEFORE any `resolved_nodes_file()` fallback so
+        // an inaccessible or missing external path never silently falls back to mutating local
+        // `nodes.txt`.
+        let nodes_path = self.local_nodes_path();
+        if let Some(configured_raw) = current_settings
+            .nodes_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let configured_path = PathBuf::from(configured_raw);
+            let same_as_local = match (configured_path.canonicalize(), nodes_path.canonicalize()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => configured_path == nodes_path,
+            };
+            if !same_as_local {
+                return Err(ServiceError::new(
+                    "EXTERNAL_NODES_SOURCE",
+                    "Cannot delete individual servers while an external nodes file path is configured. Edit the external file or clear nodesPath in Settings.",
+                ));
+            }
+        }
+
+        let exists_local = self
+            .load_local_nodes_candidates()
+            .iter()
+            .any(|c| c.config_sig == sig);
+        if !exists_local {
+            return Err(ServiceError::new(
+                "NOT_FOUND",
+                format!("Node \"{sig}\" not found in local nodes.txt."),
+            ));
+        }
+
+        let mut removed_sigs = HashSet::new();
+        removed_sigs.insert(sig.to_string());
+
+        let pre_live_sigs = self.live_valid_candidate_sigs();
+        let post_live_sigs =
+            self.simulate_delete_sigs_post_op_sigs(&removed_sigs, &pre_live_sigs);
+        let dependent_layers = self.enabled_layers_broken_by_transition(
+            &pre_live_sigs,
+            &post_live_sigs,
+            &removed_sigs,
+            &current_settings.groups,
+        )?;
+        if !dependent_layers.is_empty() {
+            return Err(ServiceError::new(
+                "LAYER_DEPENDENCY",
+                format!(
+                    "Cannot delete node \"{sig}\": referenced by enabled routing layer(s): {}. Disable or update those layers first.",
+                    dependent_layers.join(", ")
+                ),
+            ));
+        }
+
+        // Snapshot all files strictly before mutating so non-NotFound read errors abort early
+        // (never misinterpreting an unreadable file as absent) and rollback errors are surfaced.
+        let orig_nodes_bytes = fs::read(&nodes_path).map_err(|e| {
+            ServiceError::new(
+                "IO_ERROR",
+                format!("Failed to snapshot local nodes.txt before deleting node: {e}"),
+            )
+        })?;
+        let sources_path = self.out_dir.join(throne_core::NODE_SOURCES_FILE);
+        let orig_sources_bytes = match fs::read(&sources_path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(ServiceError::new(
+                    "IO_ERROR",
+                    format!("Failed to snapshot node-sources.json before deleting node: {e}"),
+                ));
+            }
+        };
+        let orig_sources_map = self.node_sources.lock().unwrap().clone();
+
+        remove_nodes_by_config_sigs(&nodes_path, &removed_sigs).map_err(ServiceError::from_core)?;
+
+        if let Err(err) = self.update_node_sources(|sources| {
+            sources.remove(sig);
+        }) {
+            *self.node_sources.lock().unwrap() = orig_sources_map;
+            if let Err(rb_err) = atomic_write(&nodes_path, &orig_nodes_bytes) {
+                return Err(ServiceError::new(
+                    "DESYNC_ERROR",
+                    format!(
+                        "{}; additionally failed to roll back nodes.txt: {rb_err}",
+                        err.message
+                    ),
+                ));
+            }
+            return Err(err);
+        }
+
+        if let Err(err) = self.try_update_settings_and_save(|s| {
+            for g in &mut s.groups {
+                g.node_sigs.retain(|item| item != sig);
+            }
+            if let LiveProfile::SingleNode { ref config_sig } = s.selected_profile {
+                if config_sig == sig {
+                    s.selected_profile = LiveProfile::AutoSelector;
+                }
+            }
+            Ok(())
+        }) {
+            *self.node_sources.lock().unwrap() = orig_sources_map;
+            let mut rb_errors = Vec::new();
+            if let Err(e) = atomic_write(&nodes_path, &orig_nodes_bytes) {
+                rb_errors.push(format!("nodes.txt: {e}"));
+            }
+            match orig_sources_bytes {
+                Some(ref bytes) => {
+                    if let Err(e) = atomic_write(&sources_path, bytes) {
+                        rb_errors.push(format!("node-sources.json: {e}"));
+                    }
+                }
+                None => {
+                    if let Err(e) = fs::remove_file(&sources_path) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            rb_errors.push(format!("remove node-sources.json: {e}"));
+                        }
+                    }
+                }
+            }
+            if !rb_errors.is_empty() {
+                return Err(ServiceError::new(
+                    "DESYNC_ERROR",
+                    format!(
+                        "{}; additionally failed to roll back: {}",
+                        err.message,
+                        rb_errors.join(", ")
+                    ),
+                ));
+            }
+            return Err(err);
+        }
+
+        self.metrics_cache.lock().unwrap().quick_pings.remove(sig);
+
+        self.controller
+            .push_log(LogLevel::Info, format!("Deleted node \"{sig}\"."));
+        Ok(self.full_state())
+    }
+
     pub fn set_group_nodes(
         &self,
         id: &str,
@@ -4706,6 +4994,8 @@ impl AppService {
         let has_layers_in_req = matches!(raw_obj.get("layers"), Some(v) if !v.is_null());
         let has_default_action_in_req =
             matches!(raw_obj.get("defaultAction"), Some(v) if !v.is_null());
+        let has_bypass_lan_in_req =
+            matches!(raw_obj.get("bypassLan"), Some(v) if !v.is_null());
         let existing = if has_layers_in_req {
             None
         } else {
@@ -4729,6 +5019,9 @@ impl AppService {
                     }
                     normalized_payload
                         .insert("valveSdrEnabled".to_string(), json!(full.valve_sdr_enabled));
+                    if has_bypass_lan_in_req {
+                        normalized_payload.insert("bypassLan".to_string(), json!(full.bypass_lan));
+                    }
                     normalized_payload.insert(
                         "bypassLanAndValveInGlobal".to_string(),
                         json!(full.bypass_lan_and_valve_in_global),
@@ -4814,6 +5107,12 @@ impl AppService {
                 if !has_default_action_in_req {
                     routing.default_action = existing.default_action;
                 }
+                if !has_bypass_lan_in_req {
+                    routing.bypass_lan = existing.bypass_lan;
+                }
+                sync_legacy_routing_fields_from_layers(&mut routing);
+            } else if !has_bypass_lan_in_req {
+                routing.bypass_lan = existing.bypass_lan;
             }
         }
 
@@ -4830,12 +5129,50 @@ impl AppService {
         default_action: DefaultRouteAction,
         layers: Vec<RoutingLayer>,
     ) -> std::result::Result<(RoutingConfig, AppStatePayload), ServiceError> {
+        self.save_routing_layers_with_globals(default_action, layers, None, None)
+    }
+
+    /// Save composite routing layers, `defaultAction`, and optional global `bypassLan` / `directDns`
+    /// overrides, validating all layers and DNS addresses before persisting atomically.
+    pub fn save_routing_layers_with_globals(
+        &self,
+        default_action: DefaultRouteAction,
+        layers: Vec<RoutingLayer>,
+        bypass_lan: Option<bool>,
+        direct_dns: Option<String>,
+    ) -> std::result::Result<(RoutingConfig, AppStatePayload), ServiceError> {
         let validated = validate_routing_layers(layers).map_err(ServiceError::from_core)?;
         // SEC-05: Never overwrite a corrupted routing.config.json with defaults.
         let mut routing = self.load_routing_strict()?;
+
+        if let Some(raw_dns) = direct_dns {
+            let trimmed = raw_dns.trim();
+            let effective_dns = if trimmed.is_empty() {
+                throne_core::routing::DEFAULT_DIRECT_DNS
+            } else {
+                trimmed
+            };
+            let normalized =
+                normalize_direct_dns(effective_dns).map_err(ServiceError::from_core)?;
+            routing.direct_dns = effective_dns.to_string();
+            routing.direct_dns_server = normalized.server;
+            routing.direct_dns_sing_box = normalized.sing_box;
+            routing.direct_dns_throne_url = normalized.throne_url;
+        }
+
         routing.default_action = default_action;
         routing.layers = validated;
         routing.layers_explicit = true;
+
+        if let Some(bl) = bypass_lan {
+            routing.bypass_lan = bl;
+            if !bl {
+                for layer in &mut routing.layers {
+                    layer.bypass_lan = false;
+                }
+            }
+        }
+
         sync_legacy_routing_fields_from_layers(&mut routing);
 
         let path = self.writable_routing_path();
@@ -5104,6 +5441,15 @@ impl AppService {
                 if let Some(surface_opacity) = bg.surface_opacity {
                     s.appearance.background.surface_opacity = surface_opacity;
                 }
+                if let Some(scale_pct) = bg.scale_pct {
+                    s.appearance.background.scale_pct = scale_pct;
+                }
+                if let Some(pos_x_pct) = bg.pos_x_pct {
+                    s.appearance.background.pos_x_pct = pos_x_pct;
+                }
+                if let Some(pos_y_pct) = bg.pos_y_pct {
+                    s.appearance.background.pos_y_pct = pos_y_pct;
+                }
             }
             Ok(())
         })?;
@@ -5211,6 +5557,9 @@ impl AppService {
         self.try_update_settings_and_save(|s| {
             s.appearance.background.kind = "image".to_string();
             s.appearance.background.has_custom_image = true;
+            s.appearance.background.scale_pct = 100;
+            s.appearance.background.pos_x_pct = 50;
+            s.appearance.background.pos_y_pct = 50;
             s.appearance.background.image_version =
                 s.appearance.background.image_version.saturating_add(1);
             Ok(())
@@ -5273,6 +5622,9 @@ impl AppService {
 
         self.try_update_settings_and_save(|s| {
             s.appearance.background.has_custom_image = false;
+            s.appearance.background.scale_pct = 100;
+            s.appearance.background.pos_x_pct = 50;
+            s.appearance.background.pos_y_pct = 50;
             if s.appearance.background.kind == "image" {
                 s.appearance.background.kind = "none".to_string();
             }
@@ -5721,6 +6073,220 @@ fn sanitize_ui_node_name(raw_name: &str, protocol: ProxyProtocol, id: u32) -> St
     } else {
         trimmed.to_string()
     }
+}
+
+/// Infer an ISO 3166-1 alpha-2 country/region code from a node display name when no live
+/// benchmark/status exit country is recorded yet (e.g. Unicode flag emojis `🇫🇮` -> `FI`,
+/// localized Russian/English country or city names, or delimited ISO tokens).
+pub fn infer_region_from_node_name(name: &str) -> String {
+    // 1. Unicode Regional Indicator Symbol pairs (U+1F1E6..=U+1F1FF -> 'A'..='Z')
+    let chars: Vec<char> = name.chars().collect();
+    for pair in chars.windows(2) {
+        let a = pair[0] as u32;
+        let b = pair[1] as u32;
+        if (0x1F1E6..=0x1F1FF).contains(&a) && (0x1F1E6..=0x1F1FF).contains(&b) {
+            let c1 = (b'A' + (a - 0x1F1E6) as u8) as char;
+            let c2 = (b'A' + (b - 0x1F1E6) as u8) as char;
+            let code = format!("{c1}{c2}");
+            if code != "EU" {
+                return code;
+            }
+        }
+    }
+
+    // 2. Common Russian & English country / major hub city names (case-insensitive)
+    let lower = name.to_lowercase();
+    const NAME_MAP: &[(&str, &str)] = &[
+        ("финляндия", "FI"),
+        ("finland", "FI"),
+        ("helsinki", "FI"),
+        ("германия", "DE"),
+        ("germany", "DE"),
+        ("frankfurt", "DE"),
+        ("нидерланды", "NL"),
+        ("голландия", "NL"),
+        ("netherlands", "NL"),
+        ("amsterdam", "NL"),
+        ("швеция", "SE"),
+        ("sweden", "SE"),
+        ("stockholm", "SE"),
+        ("великобритания", "GB"),
+        ("англия", "GB"),
+        ("united kingdom", "GB"),
+        ("britain", "GB"),
+        ("london", "GB"),
+        ("франция", "FR"),
+        ("france", "FR"),
+        ("paris", "FR"),
+        ("польша", "PL"),
+        ("poland", "PL"),
+        ("warsaw", "PL"),
+        ("соединенные штаты", "US"),
+        ("соединённые штаты", "US"),
+        ("united states", "US"),
+        ("америка", "US"),
+        ("сша", "US"),
+        ("new york", "US"),
+        ("los angeles", "US"),
+        ("dallas", "US"),
+        ("ashburn", "US"),
+        ("япония", "JP"),
+        ("japan", "JP"),
+        ("tokyo", "JP"),
+        ("сингапур", "SG"),
+        ("singapore", "SG"),
+        ("турция", "TR"),
+        ("turkey", "TR"),
+        ("turkiye", "TR"),
+        ("türkiye", "TR"),
+        ("istanbul", "TR"),
+        ("латвия", "LV"),
+        ("latvia", "LV"),
+        ("riga", "LV"),
+        ("литва", "LT"),
+        ("lithuania", "LT"),
+        ("vilnius", "LT"),
+        ("эстония", "EE"),
+        ("estonia", "EE"),
+        ("tallinn", "EE"),
+        ("швейцария", "CH"),
+        ("switzerland", "CH"),
+        ("zurich", "CH"),
+        ("австрия", "AT"),
+        ("austria", "AT"),
+        ("vienna", "AT"),
+        ("чехия", "CZ"),
+        ("czech", "CZ"),
+        ("prague", "CZ"),
+        ("норвегия", "NO"),
+        ("norway", "NO"),
+        ("oslo", "NO"),
+        ("испания", "ES"),
+        ("spain", "ES"),
+        ("madrid", "ES"),
+        ("италия", "IT"),
+        ("italy", "IT"),
+        ("milan", "IT"),
+        ("канада", "CA"),
+        ("canada", "CA"),
+        ("toronto", "CA"),
+        ("гонконг", "HK"),
+        ("hong kong", "HK"),
+        ("hongkong", "HK"),
+        ("корея", "KR"),
+        ("korea", "KR"),
+        ("seoul", "KR"),
+        ("казахстан", "KZ"),
+        ("kazakhstan", "KZ"),
+        ("almaty", "KZ"),
+        ("россия", "RU"),
+        ("russia", "RU"),
+        ("moscow", "RU"),
+        ("беларусь", "BY"),
+        ("белоруссия", "BY"),
+        ("belarus", "BY"),
+        ("minsk", "BY"),
+        ("минск", "BY"),
+        ("украина", "UA"),
+        ("ukraine", "UA"),
+        ("kyiv", "UA"),
+        ("молдова", "MD"),
+        ("moldova", "MD"),
+        ("ирландия", "IE"),
+        ("ireland", "IE"),
+        ("dublin", "IE"),
+        ("люксембург", "LU"),
+        ("luxembourg", "LU"),
+        ("болгария", "BG"),
+        ("bulgaria", "BG"),
+        ("sofia", "BG"),
+        ("румыния", "RO"),
+        ("romania", "RO"),
+        ("bucharest", "RO"),
+        ("венгрия", "HU"),
+        ("hungary", "HU"),
+        ("budapest", "HU"),
+        ("сербия", "RS"),
+        ("serbia", "RS"),
+        ("belgrade", "RS"),
+        ("израиль", "IL"),
+        ("israel", "IL"),
+        ("оаэ", "AE"),
+        ("эмираты", "AE"),
+        ("united arab emirates", "AE"),
+        ("dubai", "AE"),
+        ("бразилия", "BR"),
+        ("brazil", "BR"),
+        ("австралия", "AU"),
+        ("australia", "AU"),
+        ("sydney", "AU"),
+        ("дания", "DK"),
+        ("denmark", "DK"),
+        ("бельгия", "BE"),
+        ("belgium", "BE"),
+        ("португалия", "PT"),
+        ("portugal", "PT"),
+        ("греция", "GR"),
+        ("greece", "GR"),
+        ("кипр", "CY"),
+        ("cyprus", "CY"),
+        ("индия", "IN"),
+        ("india", "IN"),
+        ("тайвань", "TW"),
+        ("taiwan", "TW"),
+        ("грузия", "GE"),
+        ("georgia", "GE"),
+        ("армения", "AM"),
+        ("armenia", "AM"),
+        ("словакия", "SK"),
+        ("slovakia", "SK"),
+        ("хорватия", "HR"),
+        ("croatia", "HR"),
+        ("исландия", "IS"),
+        ("iceland", "IS"),
+        ("таиланд", "TH"),
+        ("тайланд", "TH"),
+        ("thailand", "TH"),
+        ("вьетнам", "VN"),
+        ("vietnam", "VN"),
+    ];
+    for (needle, code) in NAME_MAP {
+        if lower.contains(needle) {
+            return (*code).to_string();
+        }
+    }
+
+    // 3. Standalone delimited country abbreviations: case-insensitive `USA`/`UK`/`UAE` plus
+    // strictly uppercase ASCII ISO-2 tokens (uppercase avoids false positives on English words
+    // such as "in", "at", "no", "us", "is", "be", "am", "it").
+    const ISO_CODES: &[&str] = &[
+        "FI", "DE", "NL", "SE", "GB", "UK", "FR", "PL", "US", "JP", "SG", "TR", "LV", "LT", "EE",
+        "CH", "AT", "CZ", "NO", "ES", "IT", "CA", "HK", "KR", "KZ", "RU", "UA", "BY", "MD", "IE",
+        "LU", "BG", "RO", "HU", "RS", "IL", "AE", "BR", "AU", "DK", "BE", "PT", "GR", "CY", "IN",
+        "TW", "GE", "AM", "SK", "HR", "IS", "TH", "VN",
+    ];
+    for token in name.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if token.eq_ignore_ascii_case("usa") {
+            return "US".to_string();
+        }
+        if token.eq_ignore_ascii_case("uk") {
+            return "GB".to_string();
+        }
+        if token.eq_ignore_ascii_case("uae") {
+            return "AE".to_string();
+        }
+        if token.len() == 2 && token.bytes().all(|b| b.is_ascii_uppercase()) {
+            if ISO_CODES.contains(&token) {
+                return if token == "UK" {
+                    "GB".to_string()
+                } else {
+                    token.to_string()
+                };
+            }
+        }
+    }
+
+    String::new()
 }
 
 /// Validate that `dir` is an existing local filesystem directory (never a URL, UNC path,

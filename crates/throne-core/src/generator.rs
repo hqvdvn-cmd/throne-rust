@@ -332,6 +332,10 @@ pub fn build_sing_box_config_with_groups(
         "tag": "direct",
     }));
     outbounds.push(json!({
+        "type": "direct",
+        "tag": "direct-local",
+    }));
+    outbounds.push(json!({
         "type": "block",
         "tag": "block",
     }));

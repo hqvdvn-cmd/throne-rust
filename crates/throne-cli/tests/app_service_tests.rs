@@ -5060,9 +5060,9 @@ fn r3_02_layer_dependency_matches_connect_for_external_nodes_path_and_endpoint_d
     }
 
     // Scenario B: Same endpoint (protocol + host + port) with different credentials/signatures.
-    // Group contains A. Replacing nodes.txt with `B\nA` causes `ParseOptions::default()` (used by
-    // `connect`) to keep B and drop A via endpoint deduplication. Pre-check MUST match `connect`
-    // and reject with LAYER_DEPENDENCY before modifying nodes.txt.
+    // Both profiles on the same ingress `host:port` MUST be preserved (no endpoint deduplication)
+    // and visible in `full_state().nodes`, while replacing with a config where `sig_a` disappears
+    // must still fail with `LAYER_DEPENDENCY` before modifying `nodes.txt`.
     {
         let tmp = TempDir::new("r3-02-endpoint-dedupe");
         let (service, _, _) = make_service(tmp.path(), false);
@@ -5080,10 +5080,9 @@ fn r3_02_layer_dependency_matches_connect_for_external_nodes_path_and_endpoint_d
         let (_, state) = service.import_nodes_text(&uri_a, true).unwrap();
         assert_eq!(state.nodes.len(), 1);
         let sig_a = state.nodes[0].config_sig.clone();
-        let original_nodes_txt = fs::read_to_string(tmp.path().join("nodes.txt")).unwrap();
 
         let (group, _) = service
-            .create_group("EndpointGroup", vec![sig_a])
+            .create_group("EndpointGroup", vec![sig_a.clone()])
             .unwrap();
         service
             .save_routing_layers(
@@ -5102,14 +5101,592 @@ fn r3_02_layer_dependency_matches_connect_for_external_nodes_path_and_endpoint_d
             )
             .unwrap();
 
-        let replacement = format!("{uri_b}\n{uri_a}\n");
-        let err = service.import_nodes_text(&replacement, true).unwrap_err();
+        // Replacing with both B and A on the same host:port keeps both distinct config_sigs.
+        let both_text = format!("{uri_b}\n{uri_a}\n");
+        let (_, state_both) = service.import_nodes_text(&both_text, true).unwrap();
+        assert_eq!(
+            state_both.nodes.len(),
+            2,
+            "two distinct profiles sharing host:port must both be visible in full_state().nodes"
+        );
+        let sigs: Vec<&str> = state_both
+            .nodes
+            .iter()
+            .map(|n| n.config_sig.as_str())
+            .collect();
+        assert!(sigs.contains(&sig_a.as_str()));
+        assert_eq!(state_both.nodes[0].name, "Node-B");
+        assert_eq!(state_both.nodes[1].name, "Node-A");
+
+        let nodes_txt_before_reject = fs::read_to_string(tmp.path().join("nodes.txt")).unwrap();
+
+        // Replacing with only B drops sig_a -> still rejected with LAYER_DEPENDENCY.
+        let err = service.import_nodes_text(&uri_b, true).unwrap_err();
         assert_eq!(err.code, "LAYER_DEPENDENCY");
         assert!(err.message.contains("Endpoint Group Layer"));
-        // nodes.txt must remain untouched.
         assert_eq!(
             fs::read_to_string(tmp.path().join("nodes.txt")).unwrap(),
-            original_nodes_txt
+            nodes_txt_before_reject
         );
     }
+}
+
+#[test]
+fn v4_multi_relay_load_candidates_preserves_order_and_dedupes_only_config_sig() {
+    let tmp = TempDir::new("v4-multi-relay-dedupe");
+    let (service, _, _) = make_service(tmp.path(), false);
+
+    let proto = "vless";
+    let uuid_1 = format!("{}-{}-{}-{}-{}", "aaaa1111", "1111", "4111", "8111", "111111111111");
+    let uuid_2 = format!("{}-{}-{}-{}-{}", "bbbb2222", "2222", "4222", "8222", "222222222222");
+    let uuid_3 = format!("{}-{}-{}-{}-{}", "cccc3333", "3333", "4333", "8333", "333333333333");
+    let raw = format!(
+        "{proto}://{uuid_1}@198.51.100.55:443?encryption=none&security=tls&sni=edge.example.com#First-FI\n\
+         {proto}://{uuid_2}@198.51.100.55:443?encryption=none&security=tls&sni=edge.example.com#Second-DE\n\
+         {proto}://{uuid_1}@198.51.100.55:443?encryption=none&security=tls&sni=edge.example.com#First-FI-Duplicate\n\
+         {proto}://{uuid_3}@198.51.100.55:443?encryption=none&security=tls&sni=edge.example.com#Third-NL\n"
+    );
+    fs::write(tmp.path().join("nodes.txt"), raw).unwrap();
+
+    let state = service.full_state();
+    assert_eq!(state.nodes.len(), 3);
+    assert_eq!(state.nodes[0].name, "First-FI");
+    assert_eq!(state.nodes[1].name, "Second-DE");
+    assert_eq!(state.nodes[2].name, "Third-NL");
+}
+
+#[test]
+fn v4_infer_region_from_flags_russian_english_names_and_active_node_sig() {
+    use throne_cli::app_service::{infer_region_from_node_name, ProfileInput};
+
+    // Regional indicator flag emojis
+    assert_eq!(
+        infer_region_from_node_name(
+            "[EU LTE | ~19.8Mbps | 103ms] \u{1F1EB}\u{1F1EE} 0.1X - LTE #85 - Финляндия"
+        ),
+        "FI"
+    );
+    assert_eq!(infer_region_from_node_name("🇫🇮 Хельсинки #1"), "FI");
+    assert_eq!(infer_region_from_node_name("🇩🇪 Edge 02"), "DE");
+    assert_eq!(infer_region_from_node_name("🇳🇱 Node"), "NL");
+    assert_eq!(infer_region_from_node_name("🇺🇸 West"), "US");
+    assert_eq!(infer_region_from_node_name("🇬🇧 Core"), "GB");
+    assert_eq!(infer_region_from_node_name("🇯🇵 Relay"), "JP");
+
+    // Russian & English country names
+    assert_eq!(infer_region_from_node_name("Финляндия 01"), "FI");
+    assert_eq!(infer_region_from_node_name("Германия Премиум"), "DE");
+    assert_eq!(infer_region_from_node_name("Нидерланды Быстрый"), "NL");
+    assert_eq!(infer_region_from_node_name("Швеция 2"), "SE");
+    assert_eq!(infer_region_from_node_name("США Восток"), "US");
+    assert_eq!(infer_region_from_node_name("USA East"), "US");
+    assert_eq!(infer_region_from_node_name("Великобритания"), "GB");
+    assert_eq!(infer_region_from_node_name("Англия Лондон"), "GB");
+    assert_eq!(infer_region_from_node_name("UK Fast"), "GB");
+    assert_eq!(infer_region_from_node_name("Франция"), "FR");
+    assert_eq!(infer_region_from_node_name("Польша"), "PL");
+    assert_eq!(infer_region_from_node_name("Япония"), "JP");
+    assert_eq!(infer_region_from_node_name("Сингапур"), "SG");
+    assert_eq!(infer_region_from_node_name("Турция"), "TR");
+    assert_eq!(infer_region_from_node_name("Эстония"), "EE");
+    assert_eq!(infer_region_from_node_name("Латвия"), "LV");
+    assert_eq!(infer_region_from_node_name("Литва"), "LT");
+    assert_eq!(infer_region_from_node_name("Швейцария"), "CH");
+    assert_eq!(infer_region_from_node_name("Австрия"), "AT");
+    assert_eq!(infer_region_from_node_name("Чехия"), "CZ");
+    assert_eq!(infer_region_from_node_name("Казахстан"), "KZ");
+    assert_eq!(infer_region_from_node_name("Канада"), "CA");
+    assert_eq!(infer_region_from_node_name("Норвегия"), "NO");
+    assert_eq!(infer_region_from_node_name("Испания"), "ES");
+    assert_eq!(infer_region_from_node_name("Италия"), "IT");
+    assert_eq!(infer_region_from_node_name("Ирландия"), "IE");
+    assert_eq!(infer_region_from_node_name("Румыния"), "RO");
+    assert_eq!(infer_region_from_node_name("Болгария"), "BG");
+    assert_eq!(infer_region_from_node_name("Венгрия"), "HU");
+    assert_eq!(infer_region_from_node_name("Гонконг"), "HK");
+    assert_eq!(infer_region_from_node_name("Hong Kong 3"), "HK");
+    assert_eq!(infer_region_from_node_name("Беларусь"), "BY");
+    assert_eq!(infer_region_from_node_name("ОАЭ"), "AE");
+    assert_eq!(infer_region_from_node_name("Stockholm Fast"), "SE");
+    assert_eq!(infer_region_from_node_name("Server [UK] 01"), "GB");
+    assert_eq!(infer_region_from_node_name("Plain Unknown Server"), "");
+
+    // Integration with AppService: UiNodeRow.region inferred when no benchmark cf_loc,
+    // and activeNodeConfigSig populated on connect & cleared on disconnect.
+    let tmp = TempDir::new("v4-region-and-active-sig");
+    let (service, _, _) = make_service(tmp.path(), false);
+    write_dummy_sing_box(tmp.path());
+
+    let proto = "vless";
+    let uuid_fi = format!("{}-{}-{}-{}-{}", "12121212", "1212", "4212", "8212", "121212121212");
+    let uri_fi = format!(
+        "{proto}://{uuid_fi}@198.51.100.81:443?encryption=none&security=tls&sni=fi.example.com#🇫🇮%20Финляндия%201"
+    );
+    let (_, imported_state) = service.import_nodes_text(&uri_fi, true).unwrap();
+    assert_eq!(imported_state.nodes.len(), 1);
+    assert_eq!(imported_state.nodes[0].region, "FI");
+    let sig_fi = imported_state.nodes[0].config_sig.clone();
+
+    let connected = service
+        .connect(Some(ProfileInput::Name("singleNode".to_string())), Some(&sig_fi))
+        .unwrap();
+    assert_eq!(connected.vpn.state, VpnState::Connected);
+    assert_eq!(
+        connected.vpn.active_node_config_sig.as_deref(),
+        Some(sig_fi.as_str())
+    );
+
+    let disconnected = service.disconnect().unwrap();
+    assert_eq!(disconnected.vpn.state, VpnState::Disconnected);
+    assert_eq!(disconnected.vpn.active_node_config_sig, None);
+}
+
+#[test]
+fn v4_background_crop_settings_bounds_and_legacy_compat() {
+    let tmp = TempDir::new("v4-bg-crop");
+    // Write legacy app-settings.json without scalePct/posXPct/posYPct.
+    fs::write(
+        tmp.path().join("app-settings.json"),
+        serde_json::to_string_pretty(&json!({
+            "theme": "dark",
+            "lang": "ru",
+            "appearance": {
+                "themePreset": "obsidian",
+                "accentColor": "blue",
+                "background": {
+                    "kind": "gradient",
+                    "presetId": "aurora",
+                    "blurPx": 10,
+                    "overlayOpacity": 40,
+                    "surfaceOpacity": 80
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (service, _, _) = make_service(tmp.path(), false);
+    let initial = service.full_state();
+    assert_eq!(initial.settings.appearance.background.scale_pct, 100);
+    assert_eq!(initial.settings.appearance.background.pos_x_pct, 50);
+    assert_eq!(initial.settings.appearance.background.pos_y_pct, 50);
+
+    // Valid boundaries via setAppearance IPC
+    let ok_out = service.execute_command(
+        parse_ipc_envelope(
+            r#"{"id":"bg1","cmd":"setAppearance","payload":{"appearance":{"background":{"scalePct":250,"posXPct":0,"posYPct":100}}}}"#,
+        )
+        .unwrap(),
+    );
+    assert!(ok_out.reply.ok, "setAppearance valid bounds failed: {:?}", ok_out.reply.error);
+    let bg_json = &ok_out.reply.payload.as_ref().unwrap()["settings"]["appearance"]["background"];
+    assert_eq!(bg_json["scalePct"], 250);
+    assert_eq!(bg_json["posXPct"], 0);
+    assert_eq!(bg_json["posYPct"], 100);
+
+    // Invalid bounds rejected
+    for bad in [
+        r#"{"id":"b1","cmd":"setAppearance","payload":{"background":{"scalePct":99}}}"#,
+        r#"{"id":"b2","cmd":"setAppearance","payload":{"background":{"scalePct":251}}}"#,
+        r#"{"id":"b3","cmd":"setAppearance","payload":{"background":{"posXPct":101}}}"#,
+        r#"{"id":"b4","cmd":"setAppearance","payload":{"background":{"posYPct":101}}}"#,
+    ] {
+        let out = service.execute_command(parse_ipc_envelope(bad).unwrap());
+        assert!(!out.reply.ok, "expected failure for {bad}");
+        assert_eq!(out.reply.code.as_deref(), Some("INVALID_ARGUMENT"));
+    }
+
+    // Previously persisted valid values remain untouched after rejected updates.
+    let reloaded = throne_core::load_app_settings(tmp.path()).unwrap();
+    assert_eq!(reloaded.appearance.background.scale_pct, 250);
+    assert_eq!(reloaded.appearance.background.pos_x_pct, 0);
+    assert_eq!(reloaded.appearance.background.pos_y_pct, 100);
+
+    // Clearing custom background resets framing to defaults.
+    let cleared = service.clear_background_image().unwrap();
+    assert_eq!(cleared.settings.appearance.background.scale_pct, 100);
+    assert_eq!(cleared.settings.appearance.background.pos_x_pct, 50);
+    assert_eq!(cleared.settings.appearance.background.pos_y_pct, 50);
+}
+
+#[test]
+fn v4_delete_node_ipc_success_and_layer_dependency() {
+    use throne_cli::app_service::ProfileInput;
+    use throne_core::{DefaultRouteAction, LayerOutbound, LiveProfile, RoutingLayer};
+
+    let tmp = TempDir::new("v4-delete-node");
+    let (service, _, _) = make_service(tmp.path(), false);
+
+    let (_, st) = service
+        .import_nodes_text(&format!("{SAMPLE_VLESS_URI}\n{SAMPLE_HY2_URI}\n"), true)
+        .unwrap();
+    assert_eq!(st.nodes.len(), 2);
+    let sig_a = st.nodes[0].config_sig.clone();
+    let sig_b = st.nodes[1].config_sig.clone();
+
+    // Put sig_a in a group, select sig_a as active SingleNode profile, and reference sig_a from an enabled SingleNode layer.
+    let (grp_only_a, _) = service.create_group("SoloA", vec![sig_a.clone()]).unwrap();
+    let (grp_both, _) = service
+        .create_group("BothAB", vec![sig_a.clone(), sig_b.clone()])
+        .unwrap();
+    service
+        .switch_profile(ProfileInput::Name("singleNode".to_string()), Some(&sig_a))
+        .unwrap();
+    assert_eq!(
+        service.settings_snapshot().selected_profile,
+        LiveProfile::SingleNode {
+            config_sig: sig_a.clone()
+        }
+    );
+
+    service
+        .save_routing_layers(
+            DefaultRouteAction::Proxy,
+            vec![RoutingLayer {
+                id: "layer-single".to_string(),
+                name: "Pinned Single Layer".to_string(),
+                enabled: true,
+                priority: 10,
+                outbound: LayerOutbound::SingleNode {
+                    config_sig: sig_a.clone(),
+                },
+                proxy_domains: vec!["pinned.example.com".to_string()],
+                ..RoutingLayer::default()
+            }],
+        )
+        .unwrap();
+
+    // 1. Blocked by enabled SingleNode layer -> LAYER_DEPENDENCY, nothing mutated.
+    let del_env = parse_ipc_envelope(&format!(
+        r#"{{"id":"dn1","cmd":"deleteNode","payload":{{"configSig":"{sig_a}"}}}}"#
+    ))
+    .unwrap();
+    let err_single = service.execute_command(del_env);
+    assert!(!err_single.reply.ok);
+    assert_eq!(err_single.reply.code.as_deref(), Some("LAYER_DEPENDENCY"));
+    assert!(err_single
+        .reply
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("Pinned Single Layer"));
+    assert_eq!(service.full_state().nodes.len(), 2);
+
+    // 2. Switch layer to Group SoloA -> still blocked with LAYER_DEPENDENCY because SoloA would have 0 live nodes.
+    service
+        .save_routing_layers(
+            DefaultRouteAction::Proxy,
+            vec![RoutingLayer {
+                id: "layer-solo-grp".to_string(),
+                name: "Solo Group Layer".to_string(),
+                enabled: true,
+                priority: 10,
+                outbound: LayerOutbound::Group {
+                    group_id: grp_only_a.id.clone(),
+                },
+                proxy_domains: vec!["solo.example.com".to_string()],
+                ..RoutingLayer::default()
+            }],
+        )
+        .unwrap();
+    let err_grp = service.delete_node(&sig_a).unwrap_err();
+    assert_eq!(err_grp.code, "LAYER_DEPENDENCY");
+    assert!(err_grp.message.contains("Solo Group Layer"));
+
+    // 3. Switch layer to Group BothAB (sig_b survives!) -> deletion succeeds!
+    service
+        .save_routing_layers(
+            DefaultRouteAction::Proxy,
+            vec![RoutingLayer {
+                id: "layer-both-grp".to_string(),
+                name: "Both Group Layer".to_string(),
+                enabled: true,
+                priority: 10,
+                outbound: LayerOutbound::Group {
+                    group_id: grp_both.id.clone(),
+                },
+                proxy_domains: vec!["both.example.com".to_string()],
+                ..RoutingLayer::default()
+            }],
+        )
+        .unwrap();
+
+    let ok_out = service.execute_command(
+        parse_ipc_envelope(&format!(
+            r#"{{"id":"dn2","cmd":"deleteNode","payload":{{"configSig":"{sig_a}"}}}}"#
+        ))
+        .unwrap(),
+    );
+    assert!(ok_out.reply.ok, "deleteNode failed: {:?}", ok_out.reply.error);
+    assert!(ok_out.effects.broadcast_state);
+    assert!(ok_out.effects.refresh_tray);
+
+    let after = service.full_state();
+    assert_eq!(after.nodes.len(), 1);
+    assert_eq!(after.nodes[0].config_sig, sig_b);
+    assert_eq!(after.settings.selected_profile, LiveProfile::AutoSelector);
+    for g in &after.groups {
+        assert!(!g.node_sigs.contains(&sig_a));
+    }
+    let sources = throne_core::load_node_sources(tmp.path()).unwrap();
+    assert!(!sources.contains_key(&sig_a));
+    assert!(sources.contains_key(&sig_b));
+
+    // Deleting unknown sig -> NOT_FOUND
+    let nf = service.delete_node(&sig_a).unwrap_err();
+    assert_eq!(nf.code, "NOT_FOUND");
+}
+
+#[test]
+fn v4_save_routing_layers_global_bypass_lan_and_direct_dns() {
+    use throne_core::{build_live_sing_box_config, LiveConfigOptions, LiveProfile, RoutingOverrides};
+
+    let tmp = TempDir::new("v4-global-routing");
+    let (service, _, _) = make_service(tmp.path(), false);
+    service.import_nodes_text(SAMPLE_VLESS_URI, true).unwrap();
+
+    // 1. Update global bypassLan=false and directDns="8.8.8.8" via saveRoutingLayers IPC.
+    let out = service.execute_command(
+        parse_ipc_envelope(
+            r#"{"id":"gr1","cmd":"saveRoutingLayers","payload":{"defaultAction":"proxy","bypassLan":false,"directDns":"8.8.8.8","layers":[{"id":"gaming-valve-sdr","name":"Gaming · Valve SDR","enabled":true,"priority":10,"outbound":{"kind":"default"},"valveSdrEnabled":false,"bypassLan":true,"directProcessNames":["deadlock.exe"]}]}}"#,
+        )
+        .unwrap(),
+    );
+    assert!(out.reply.ok, "saveRoutingLayers failed: {:?}", out.reply.error);
+
+    let state = service.full_state();
+    assert!(!state.routing.bypass_lan);
+    assert!(!state.routing.bypass_lan_and_valve_in_global);
+    assert_eq!(state.routing.direct_dns, "8.8.8.8");
+    assert_eq!(state.routing.direct_dns_server, "8.8.8.8");
+    assert_eq!(state.routing.direct_dns_sing_box["server"], "8.8.8.8");
+
+    // Reloaded from disk matches and live sing-box config reflects both globals.
+    let reloaded = throne_core::load_routing_config(
+        Some(&tmp.path().join("routing.config.json")),
+        &RoutingOverrides::default(),
+    )
+    .unwrap()
+    .config;
+    assert!(!reloaded.bypass_lan);
+    assert_eq!(reloaded.direct_dns_server, "8.8.8.8");
+
+    let cands = throne_core::parse_proxy_uri_list(
+        SAMPLE_VLESS_URI,
+        throne_core::ParseOptions {
+            dedupe_by_endpoint: false,
+            ..Default::default()
+        },
+    )
+    .candidates;
+    let live_off = build_live_sing_box_config(
+        &LiveConfigOptions {
+            profile: LiveProfile::Gaming,
+            routing: reloaded.clone(),
+            ..Default::default()
+        },
+        &cands,
+        None,
+    )
+    .unwrap();
+    assert_eq!(live_off.config["dns"]["servers"][0]["server"], "8.8.8.8");
+    let rules_off = live_off.config["route"]["rules"].as_array().unwrap();
+    assert!(
+        !rules_off.iter().any(|r| r["ip_is_private"] == json!(true)),
+        "global bypassLan=false must suppress ip_is_private direct rule"
+    );
+
+    // 2. Invalid directDns (bare domain or loopback IP) rejected without mutating routing.config.json.
+    let before_invalid = fs::read_to_string(tmp.path().join("routing.config.json")).unwrap();
+    let bad_domain = service.execute_command(
+        parse_ipc_envelope(
+            r#"{"id":"gr2","cmd":"saveRoutingLayers","payload":{"defaultAction":"proxy","bypassLan":true,"directDns":"dns.google","layers":[]}}"#,
+        )
+        .unwrap(),
+    );
+    assert!(!bad_domain.reply.ok);
+    assert_eq!(bad_domain.reply.code.as_deref(), Some("INVALID_ARGUMENT"));
+
+    let bad_loopback = service.execute_command(
+        parse_ipc_envelope(
+            r#"{"id":"gr3","cmd":"saveRoutingLayers","payload":{"defaultAction":"proxy","bypassLan":true,"directDns":"127.0.0.1","layers":[]}}"#,
+        )
+        .unwrap(),
+    );
+    assert!(!bad_loopback.reply.ok);
+    assert_eq!(bad_loopback.reply.code.as_deref(), Some("SSRF_BLOCKED"));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("routing.config.json")).unwrap(),
+        before_invalid
+    );
+
+    // 3. Re-enabling global bypassLan=true (even with layer bypassLan=false) and clearing directDns="" resets to 1.1.1.1.
+    let out_on = service.execute_command(
+        parse_ipc_envelope(
+            r#"{"id":"gr4","cmd":"saveRoutingLayers","payload":{"defaultAction":"proxy","bypassLan":true,"directDns":"","layers":[{"id":"custom","name":"Custom","enabled":true,"priority":10,"outbound":{"kind":"default"},"valveSdrEnabled":false,"bypassLan":false}]}}"#,
+        )
+        .unwrap(),
+    );
+    assert!(out_on.reply.ok, "saveRoutingLayers re-enable failed: {:?}", out_on.reply.error);
+    let state_on = service.full_state();
+    assert!(state_on.routing.bypass_lan);
+    assert_eq!(state_on.routing.direct_dns_server, "1.1.1.1");
+
+    let live_on = build_live_sing_box_config(
+        &LiveConfigOptions {
+            profile: LiveProfile::Gaming,
+            routing: state_on.routing,
+            ..Default::default()
+        },
+        &cands,
+        None,
+    )
+    .unwrap();
+    assert_eq!(live_on.config["dns"]["servers"][0]["server"], "1.1.1.1");
+    let rules_on = live_on.config["route"]["rules"].as_array().unwrap();
+    assert!(
+        rules_on
+            .iter()
+            .any(|r| r["ip_is_private"] == json!(true) && r["outbound"] == "direct"),
+        "global bypassLan=true must emit ip_is_private direct rule even when individual layers have bypassLan=false"
+    );
+}
+
+#[test]
+fn v4_delete_node_guards_active_vpn_external_nodes_path_and_rolls_back_on_write_error() {
+    use throne_cli::app_service::PartialAppSettings;
+
+    // 1. DeleteNode runs in background so UI thread never blocks on vpn_lifecycle_lock.
+    let env = parse_ipc_envelope(r#"{"id":"dn-bg","cmd":"deleteNode","payload":{"configSig":"abc"}}"#).unwrap();
+    assert!(env.command.runs_in_background());
+
+    // 2. Active connected node cannot be deleted (NODE_ACTIVE) until disconnected.
+    let tmp = TempDir::new("v4-delete-node-sec");
+    let (service, _, _) = make_service(tmp.path(), false);
+    write_dummy_sing_box(tmp.path());
+    let (_, st) = service
+        .import_nodes_text(&format!("{SAMPLE_VLESS_URI}\n{SAMPLE_HY2_URI}\n"), true)
+        .unwrap();
+    let sig_a = st.nodes[0].config_sig.clone();
+    let sig_b = st.nodes[1].config_sig.clone();
+
+    service.connect(None, Some(&sig_a)).unwrap();
+
+    let before_nodes = fs::read_to_string(tmp.path().join("nodes.txt")).unwrap();
+    let active_err = service.delete_node(&sig_a).unwrap_err();
+    assert_eq!(active_err.code, "NODE_ACTIVE");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("nodes.txt")).unwrap(),
+        before_nodes
+    );
+
+    // Deleting an unrelated inactive node succeeds while sig_a stays connected.
+    let after_b = service.delete_node(&sig_b).unwrap();
+    assert_eq!(after_b.nodes.len(), 1);
+    assert_eq!(after_b.nodes[0].config_sig, sig_a);
+
+    // After disconnect, connect with automatic Gaming profile -> ANY pool node is protected.
+    service.disconnect().unwrap();
+    service
+        .connect(Some(throne_cli::app_service::ProfileInput::Name("gaming".to_string())), None)
+        .unwrap();
+    let auto_err = service.delete_node(&sig_a).unwrap_err();
+    assert_eq!(auto_err.code, "NODE_ACTIVE");
+
+    // After disconnect, deleting sig_a is allowed.
+    service.disconnect().unwrap();
+    let after_a = service.delete_node(&sig_a).unwrap();
+    assert!(after_a.nodes.is_empty());
+
+    // 3. External nodesPath (even if missing/inaccessible on disk) blocks delete_node with EXTERNAL_NODES_SOURCE.
+    let tmp_ext = TempDir::new("v4-delete-node-ext");
+    let (svc_ext, _, _) = make_service(tmp_ext.path(), false);
+    let (_, st_ext) = svc_ext
+        .import_nodes_text(&format!("{SAMPLE_VLESS_URI}\n"), true)
+        .unwrap();
+    let ext_sig = st_ext.nodes[0].config_sig.clone();
+    let missing_external = tmp_ext.path().join("does-not-exist-external-nodes.txt");
+    svc_ext
+        .save_partial_settings(PartialAppSettings {
+            nodes_path: Some(Some(missing_external.to_string_lossy().to_string())),
+            ..Default::default()
+        })
+        .unwrap();
+    let before_ext_local = fs::read_to_string(tmp_ext.path().join("nodes.txt")).unwrap();
+    let ext_err = svc_ext.delete_node(&ext_sig).unwrap_err();
+    assert_eq!(ext_err.code, "EXTERNAL_NODES_SOURCE");
+    assert_eq!(
+        fs::read_to_string(tmp_ext.path().join("nodes.txt")).unwrap(),
+        before_ext_local,
+        "local nodes.txt must remain untouched when external nodesPath rejects delete_node"
+    );
+
+    // 4. Transactional rollback & snapshot guard:
+    // 4a. Unreadable node-sources.json (directory) fails at pre-mutation snapshot without touching nodes.txt.
+    let tmp_rb = TempDir::new("v4-delete-node-rb");
+    let (svc_rb, _, _) = make_service(tmp_rb.path(), false);
+    let (_, st_rb) = svc_rb
+        .import_nodes_text(&format!("{SAMPLE_VLESS_URI}\n{SAMPLE_HY2_URI}\n"), true)
+        .unwrap();
+    let rb_sig = st_rb.nodes[0].config_sig.clone();
+    let orig_nodes_txt = fs::read_to_string(tmp_rb.path().join("nodes.txt")).unwrap();
+    let sources_path = tmp_rb.path().join("node-sources.json");
+    let _ = fs::remove_file(&sources_path);
+    fs::create_dir(&sources_path).unwrap();
+
+    let snap_err = svc_rb.delete_node(&rb_sig).unwrap_err();
+    assert_eq!(snap_err.code, "IO_ERROR");
+    assert_eq!(
+        fs::read_to_string(tmp_rb.path().join("nodes.txt")).unwrap(),
+        orig_nodes_txt,
+        "nodes.txt must remain untouched when pre-delete node-sources.json snapshot fails"
+    );
+
+    // 4b. Failure during app-settings.json persistence rolls back BOTH nodes.txt and node-sources.json.
+    fs::remove_dir(&sources_path).unwrap();
+    let orig_sources_json = r#"{"version":1,"nodes":{}}"#;
+    fs::write(&sources_path, orig_sources_json).unwrap();
+    let settings_path = tmp_rb.path().join("app-settings.json");
+    let _ = fs::remove_file(&settings_path);
+    fs::create_dir(&settings_path).unwrap();
+
+    let rb_err = svc_rb.delete_node(&rb_sig);
+    assert!(rb_err.is_err(), "expected failure when app-settings.json is a directory");
+    assert_eq!(
+        fs::read_to_string(tmp_rb.path().join("nodes.txt")).unwrap(),
+        orig_nodes_txt,
+        "nodes.txt must be rolled back byte-for-byte when app-settings.json persistence fails"
+    );
+    assert_eq!(
+        fs::read_to_string(&sources_path).unwrap(),
+        orig_sources_json,
+        "node-sources.json must be rolled back byte-for-byte when app-settings.json persistence fails"
+    );
+
+    // 5. Legacy saveRouting omitting bypassLan preserves prior bypassLan=false across reload.
+    let tmp_lr = TempDir::new("v4-legacy-save-routing-bypass-lan");
+    let (svc_lr, _, _) = make_service(tmp_lr.path(), false);
+    let off_out = svc_lr.execute_command(
+        parse_ipc_envelope(
+            r#"{"id":"lr1","cmd":"saveRoutingLayers","payload":{"defaultAction":"proxy","bypassLan":false,"layers":[{"id":"custom","name":"Custom","enabled":true,"priority":10,"outbound":{"kind":"default"},"valveSdrEnabled":false,"bypassLan":false}]}}"#,
+        )
+        .unwrap(),
+    );
+    assert!(off_out.reply.ok);
+    assert!(!svc_lr.full_state().routing.bypass_lan);
+
+    let legacy_dns = svc_lr.execute_command(
+        parse_ipc_envelope(
+            r#"{"id":"lr2","cmd":"saveRouting","payload":{"config":{"directDns":"8.8.8.8"}}}"#,
+        )
+        .unwrap(),
+    );
+    assert!(legacy_dns.reply.ok, "legacy saveRouting failed: {:?}", legacy_dns.reply.error);
+    let reloaded = svc_lr.full_state().routing;
+    assert!(
+        !reloaded.bypass_lan,
+        "legacy saveRouting without bypassLan must preserve bypassLan=false"
+    );
+    assert_eq!(reloaded.direct_dns_server, "8.8.8.8");
 }

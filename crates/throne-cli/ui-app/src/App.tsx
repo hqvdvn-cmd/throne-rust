@@ -16,7 +16,7 @@ import {
   snapshot,
   type Run,
 } from "./ipc";
-import type { State, View } from "./types";
+import type { Frame, State, View } from "./types";
 import { translate } from "./i18n";
 import { OverviewView } from "./views/OverviewView";
 import { ServersView } from "./views/ServersView";
@@ -33,6 +33,7 @@ const dialogCommands = new Set([
   "setGroupNodes",
   "deleteSubscription",
   "deleteGroup",
+  "deleteNode",
   "fetchSubscription",
   "importNodesText",
   "importThroneDb",
@@ -89,8 +90,12 @@ export default function App() {
         code === "NO_IPC" ||
         code === "TIMEOUT" ||
         code === "TASK_BUSY" ||
-        code === "NO_NODES";
-      const error = reply.error?.trim() || (known ? t(code) : t("failed"));
+        code === "NO_NODES" ||
+        code === "LAYER_DEPENDENCY";
+      const error =
+        code === "LAYER_DEPENDENCY" && cmd === "deleteNode"
+          ? t(code)
+          : reply.error?.trim() || (known ? t(code) : t("failed"));
       if (!dialogCommands.has(cmd) || !document.querySelector("dialog[open]"))
         setNotice(error);
       return { ok: false, error };
@@ -98,6 +103,14 @@ export default function App() {
     return { ok: true };
   };
   useEffect(() => {
+    function suppressMenu(event: MouseEvent) {
+      if (!(
+        event.target instanceof Element &&
+        event.target.closest('input,textarea,[contenteditable="true"]')
+      ))
+        event.preventDefault();
+    }
+    document.addEventListener("contextmenu", suppressMenu, true);
     const cleanup = listen((event) => {
       if (event.type === "state") setState(snapshot(event.state));
       else if (event.type === "tick")
@@ -107,6 +120,7 @@ export default function App() {
     const timer = setTimeout(() => void run("getFullState"), 0);
     return () => {
       clearTimeout(timer);
+      document.removeEventListener("contextmenu", suppressMenu, true);
       cleanup();
     };
   }, []);
@@ -116,6 +130,35 @@ export default function App() {
   useEffect(() => {
     main.current?.scrollTo(0, 0);
   }, [view]);
+  // Keep the latest frame alive across navigation and serialize it with other appearance writes.
+  const [preview, setPreview] = useState<{ version: number; frame: Frame }>();
+  const background = state?.settings.appearance.background;
+  const writingAppearance = pending.has("setAppearance");
+  const inFlight = useRef<typeof preview>(undefined);
+  useEffect(() => {
+    if (!preview) return;
+    if (
+      preview.version !== background?.imageVersion ||
+      !background.hasCustomImage
+    ) {
+      setPreview(undefined);
+      return;
+    }
+    if (writingAppearance || inFlight.current === preview) return;
+    const timer = setTimeout(async () => {
+      if (flights.current.has("setAppearance")) return;
+      inFlight.current = preview;
+      await run("setAppearance", { background: preview.frame });
+      setPreview((latest) => (latest === preview ? undefined : latest));
+      inFlight.current = undefined;
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [
+    preview,
+    background?.imageVersion,
+    background?.hasCustomImage,
+    writingAppearance,
+  ]);
   if (!state)
     return (
       <main className="loading" role="status">
@@ -127,6 +170,14 @@ export default function App() {
     );
   const { vpn, settings } = state,
     { themePreset, accentColor, background: bg } = settings.appearance;
+  const frame =
+    preview?.version === bg.imageVersion
+      ? preview.frame
+      : {
+          scalePct: bg.scalePct ?? 100,
+          posXPct: bg.posXPct ?? 50,
+          posYPct: bg.posYPct ?? 50,
+        };
   const status = vpn.state.status;
   const Screen = screens[view];
   return (
@@ -145,6 +196,9 @@ export default function App() {
       {bg.kind === "image" && bg.hasCustomImage && (
         <img
           className="bg-layer-img"
+          data-bg-scale={frame.scalePct}
+          data-bg-x={frame.posXPct}
+          data-bg-y={frame.posYPct}
           src={"/bg/active?v=" + bg.imageVersion}
           alt=""
         />
@@ -190,7 +244,7 @@ export default function App() {
           />
           <span className="version">
             <i className="dot" data-status={status} title={t(status)} />
-            Throne SDR · UI v3
+            Throne SDR · UI v4
           </span>
         </footer>
       </aside>
@@ -219,6 +273,10 @@ export default function App() {
         )}
         <Screen
           state={state}
+          frame={frame}
+          adjustFrame={(next) =>
+            setPreview({ version: bg.imageVersion, frame: next })
+          }
           lang={lang}
           run={run}
           navigate={navigate}
@@ -274,10 +332,7 @@ function BrandMark() {
         fill="url(#throne-crest-right)"
         d="M248 41 218 144 128 244 97 209 193 111 153 126 144 115 182 66Z"
       />
-      <path
-        fill="#4721af"
-        d="M248 41 193 111 153 126 144 115 182 66Z"
-      />
+      <path fill="#4721af" d="M248 41 193 111 153 126 144 115 182 66Z" />
       <path fill="#b5acff" d="M248 41 183 83 144 115 182 66Z" />
       <path
         fill="url(#throne-crest-left)"
