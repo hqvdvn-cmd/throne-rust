@@ -129,8 +129,8 @@ pub use runtime_config::{
     generate_clash_secret, layer_group_outbound_tag, load_inline_valve_cidrs,
     rebind_clash_api_port, resolve_layer_outbounds, verify_route_rule_outbounds_exist,
     write_live_runtime_config, BuiltRoutingSections, GeneratedLiveConfig, LiveConfigOptions,
-    LiveProfile, ResolvedLayerOutbounds, ValveRuleMode, DEFAULT_MIXED_PORT,
-    LAN_ALLOWED_SOURCE_CIDRS,
+    LiveProfile, ResolvedLayerOutbounds, ValveRuleMode, DEFAULT_MIXED_PORT, DEFAULT_TUN_MTU,
+    LAN_ALLOWED_SOURCE_CIDRS, MAX_UNBENCHMARKED_URLTEST_NODES,
 };
 pub use subscriptions::{
     derive_legacy_subscription_id, fetch_subscription_url, fetch_subscription_url_with_lookup,
@@ -163,6 +163,6 @@ pub use throne_db::{
 pub use vpn_controller::{
     is_tun_interface_conflict, parse_log_line, strip_ansi_codes, LaunchedProcess, LogEntry,
     LogLevel, ManagedProcess, ProcessLauncher, RealSingBoxLauncher, VpnConnectRequest,
-    VpnController, VpnRuntimeSnapshot, VpnState, LOG_RING_CAPACITY, TRAFFIC_HISTORY_CAPACITY,
-    TUN_CONFLICT_HINT,
+    VpnController, VpnRuntimeSnapshot, VpnState, LOG_RING_CAPACITY, MAX_VPN_LOG_BYTES,
+    TRAFFIC_HISTORY_CAPACITY, TUN_CONFLICT_HINT, VPN_LOG_FILE,
 };

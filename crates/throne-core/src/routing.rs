@@ -39,7 +39,7 @@ pub const DEFAULT_THRONE_EXTRA_PRIVATE_RANGES: &[&str] = &[
 
 pub const DEFAULT_THRONE_GROUP_NAME: &str = "SDR Toolkit";
 pub const DEFAULT_THRONE_ROUTE_NAME: &str = "SDR Toolkit — Valve L3 Bypass";
-pub const DEFAULT_DIRECT_DNS: &str = "1.1.1.1";
+pub const DEFAULT_DIRECT_DNS: &str = "https://1.1.1.1/dns-query";
 
 pub const DEFAULT_DIRECT_PROCESS_NAMES: &[&str] = &[
     "deadlock.exe",
@@ -787,9 +787,16 @@ pub fn normalize_direct_dns(direct_dns: &str) -> Result<NormalizedDirectDns> {
         sb.insert("server".to_string(), json!(server));
         if let Some(port) = u.port() {
             sb.insert("server_port".to_string(), json!(port));
+        } else if scheme == "https" {
+            sb.insert("server_port".to_string(), json!(443));
         }
-        if scheme == "https" && !u.path().is_empty() && u.path() != "/" {
-            sb.insert("path".to_string(), json!(u.path()));
+        if scheme == "https" {
+            let path = if u.path().is_empty() || u.path() == "/" {
+                "/dns-query"
+            } else {
+                u.path()
+            };
+            sb.insert("path".to_string(), json!(path));
         }
 
         return Ok(NormalizedDirectDns {

@@ -299,7 +299,7 @@ fn runtime_config_single_node_selects_exact_config_sig_and_rejects_unknown_sig()
 }
 
 #[test]
-fn runtime_config_tun_enabled_adds_throne_tun_inbound_with_mtu_9000_and_strict_route() {
+fn runtime_config_tun_enabled_adds_throne_tun_inbound_with_mtu_1420_and_strict_route_false() {
     let cands = sample_candidates();
     let opts = LiveConfigOptions {
         profile: LiveProfile::Gaming,
@@ -315,9 +315,9 @@ fn runtime_config_tun_enabled_adds_throne_tun_inbound_with_mtu_9000_and_strict_r
     assert_eq!(tun["tag"], "tun-in");
     assert_eq!(tun["interface_name"], "throne-sdr-tun");
     assert_eq!(tun["address"], json!(["172.19.0.1/30"]));
-    assert_eq!(tun["mtu"], 9000);
+    assert_eq!(tun["mtu"], 1420);
     assert_eq!(tun["auto_route"], true);
-    assert_eq!(tun["strict_route"], true);
+    assert_eq!(tun["strict_route"], false);
     assert_eq!(tun["stack"], "mixed");
 }
 
@@ -6073,4 +6073,144 @@ fn v4_tailscale_bypass_in_proxy_override_tun_exclude_and_unpinned_direct_local()
         .collect();
     assert!(cidrs.contains(&"100.64.0.0/10"));
     assert!(cidrs.contains(&"fd7a:115c:a1e0::/48"));
+}
+
+#[test]
+fn default_direct_dns_uses_ip_doh_and_urltest_keeps_live_connections_and_caps_pool() {
+    // 1. Default directDns must use IP-based DoH so ISP/router UDP:53 blocks on default_interface
+    //    cannot break `direct` processes (Steam, etc.).
+    let def = RoutingConfig::default();
+    assert_eq!(def.direct_dns_server, "1.1.1.1");
+    assert_eq!(def.direct_dns_sing_box["type"], "https");
+    assert_eq!(def.direct_dns_sing_box["server"], "1.1.1.1");
+    assert_eq!(def.direct_dns_sing_box["server_port"], 443);
+    assert_eq!(def.direct_dns_sing_box["path"], "/dns-query");
+
+    // 2. Build >25 unbenchmarked VLESS candidates (some RU/relay first, non-RU after) and verify
+    //    urltest does not interrupt existing connections, caps pool to MAX_UNBENCHMARKED_URLTEST_NODES,
+    //    and prioritizes non-RU nodes ahead of RU/relay nodes.
+    let scheme = "vless";
+    let mut lines = Vec::new();
+    for i in 1..=5u32 {
+        lines.push(format!(
+            "{scheme}://00000000-0000-0000-0000-0000000000{:02}@198.51.100.{i}:443?encryption=none&security=tls&sni=example.com#RU-Relay-{i}",
+            i
+        ));
+    }
+    for i in 6..=30u32 {
+        lines.push(format!(
+            "{scheme}://00000000-0000-0000-0000-0000000000{:02}@203.0.113.{i}:443?encryption=none&security=tls&sni=example.com#DE-Fast-{i}",
+            i
+        ));
+    }
+    let parsed = parse_proxy_uri_list(&lines.join("\n"), ParseOptions::default());
+    assert_eq!(parsed.candidates.len(), 30);
+
+    let generated = build_live_sing_box_config(
+        &LiveConfigOptions {
+            profile: LiveProfile::Work,
+            tun_enabled: true,
+            ..Default::default()
+        },
+        &parsed.candidates,
+        None,
+    )
+    .unwrap();
+
+    let outbounds = generated.config["outbounds"].as_array().unwrap();
+    let selector = outbounds.iter().find(|o| o["tag"] == "proxy").unwrap();
+    assert_eq!(selector["interrupt_exist_connections"], true);
+    // Manual selector retains all 30 nodes + proxy-auto + discord-auto.
+    assert_eq!(selector["outbounds"].as_array().unwrap().len(), 32);
+
+    let proxy_auto = outbounds.iter().find(|o| o["tag"] == "proxy-auto").unwrap();
+    assert_eq!(proxy_auto["type"], "urltest");
+    assert_eq!(proxy_auto["interrupt_exist_connections"], false);
+    assert_eq!(proxy_auto["interval"], "5m");
+    assert_eq!(proxy_auto["tolerance"], 100);
+    let pa_members: Vec<&str> = proxy_auto["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(pa_members.len(), throne_core::MAX_UNBENCHMARKED_URLTEST_NODES);
+    // None of the 5 RU-Relay nodes (ids 1..=5) should precede the 25 DE-Fast nodes in the 20-node cap.
+    for ru_id in 1..=5 {
+        let ru_tag = format!("vless-{ru_id}");
+        assert!(
+            !pa_members.contains(&ru_tag.as_str()),
+            "RU/relay node {ru_tag} should be ranked after non-RU nodes in {pa_members:?}"
+        );
+    }
+
+    let discord_auto = outbounds.iter().find(|o| o["tag"] == "discord-auto").unwrap();
+    assert_eq!(discord_auto["type"], "urltest");
+    assert_eq!(discord_auto["interrupt_exist_connections"], false);
+    assert_eq!(discord_auto["tolerance"], 80);
+}
+
+#[test]
+fn vpn_controller_persists_redacted_logs_to_vpn_log_file() {
+    let tmp = TempDirGuard(unique_temp_dir("vpn-log-persist"));
+    let fake_exe = tmp.0.join("sing-box.exe");
+    fs::write(&fake_exe, b"fake").unwrap();
+
+    let cands = sample_candidates();
+    let live_config = build_live_sing_box_config(
+        &LiveConfigOptions {
+            profile: LiveProfile::Gaming,
+            tun_enabled: false,
+            out_dir: Some(tmp.0.clone()),
+            ..Default::default()
+        },
+        &cands,
+        None,
+    )
+    .unwrap();
+
+    let secret_uuid = ["12345678", "1234", "1234", "1234", "123456789abc"].join("-");
+    let sample_stderr = format!(
+        "ERROR[0001] dial {}://{secret_uuid}@203.0.113.99:443 failed\n",
+        "vless"
+    );
+    let launcher = Arc::new(MockProcessLauncher::staying_alive(
+        "INFO[0000] sing-box started\n",
+        &sample_stderr,
+    ));
+    let reg = Arc::new(MemoryProxyRegistry::default());
+    let controller = VpnController::with_dependencies(
+        launcher,
+        SystemProxyManager::with_backend(reg),
+        Arc::new(|| true),
+        Duration::from_millis(60),
+        Duration::from_millis(50),
+    );
+
+    controller
+        .connect(VpnConnectRequest {
+            sing_box_exe: fake_exe,
+            out_dir: tmp.0.clone(),
+            live_config,
+            tun_enabled: false,
+            system_proxy_enabled: false,
+            proxy_backup_path: Some(tmp.0.join("proxy-backup.json")),
+        })
+        .unwrap();
+    controller.disconnect().unwrap();
+
+    let log_path = tmp.0.join(throne_core::VPN_LOG_FILE);
+    assert!(log_path.is_file(), "expected persistent vpn.log to be written");
+    let content = fs::read_to_string(&log_path).unwrap();
+    assert!(content.contains("Starting sing-box"), "log content: {content}");
+    assert!(content.contains("sing-box started"), "log content: {content}");
+    assert!(content.contains("VPN disconnected."), "log content: {content}");
+    assert!(
+        !content.contains(&secret_uuid),
+        "UUID secret must be redacted in vpn.log: {content}"
+    );
+    assert!(
+        !content.contains("203.0.113.99"),
+        "remote IP must be redacted in vpn.log: {content}"
+    );
 }

@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +15,9 @@ use crate::clash_api::{ClashApiClient, LiveConnection, TrafficStats};
 use crate::elevation::is_elevated;
 use crate::error::{CoreError, Result};
 use crate::paths::{
-    hide_window, validate_sing_box_executable_path, validate_sing_box_path_syntax,
+    hide_window, reject_reparse_points_in_existing_ancestors,
+    reject_reparse_points_in_path_components, reject_symlink_or_reparse_point,
+    validate_sing_box_executable_path, validate_sing_box_path_syntax, verify_open_file_handle,
     with_windows_spawn_lock,
 };
 use crate::runtime_config::{
@@ -26,6 +29,8 @@ use crate::system_proxy::SystemProxyManager;
 
 pub const LOG_RING_CAPACITY: usize = 2000;
 pub const TRAFFIC_HISTORY_CAPACITY: usize = 60;
+pub const VPN_LOG_FILE: &str = "vpn.log";
+pub const MAX_VPN_LOG_BYTES: u64 = 512 * 1024;
 pub const TUN_CONFLICT_HINT: &str =
     " (TUN interface is already in use by another VPN client such as Throne; disconnect it or disable TUN.)";
 const DEFAULT_STARTUP_GRACE: Duration = Duration::from_millis(450);
@@ -344,6 +349,104 @@ struct LogRingBuffer {
     next_seq: u64,
     entries: VecDeque<LogEntry>,
     capacity: usize,
+    file_path: Option<PathBuf>,
+}
+
+fn log_level_label(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Trace => "TRACE",
+        LogLevel::Debug => "DEBUG",
+        LogLevel::Info => "INFO",
+        LogLevel::Warn => "WARN",
+        LogLevel::Error => "ERROR",
+    }
+}
+
+fn append_redacted_vpn_log_line(path: &Path, entry: &LogEntry) {
+    if reject_reparse_points_in_existing_ancestors(path).is_err() {
+        return;
+    }
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    if reject_reparse_points_in_path_components(parent).is_err() {
+        return;
+    }
+    let Ok(canon_parent) = fs::canonicalize(parent) else {
+        return;
+    };
+    if path.exists() && reject_symlink_or_reparse_point(path).is_err() {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_file() && meta.len() >= MAX_VPN_LOG_BYTES {
+            let rotated = path.with_extension("log.old");
+            if reject_reparse_points_in_existing_ancestors(&rotated).is_ok()
+                && (!rotated.exists() || reject_symlink_or_reparse_point(&rotated).is_ok())
+            {
+                let _ = fs::remove_file(&rotated);
+                let _ = fs::rename(path, &rotated);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    let open_res = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    };
+    #[cfg(not(windows))]
+    let open_res = OpenOptions::new().create(true).append(true).open(path);
+
+    let Ok(mut file) = open_res else {
+        return;
+    };
+    // Post-open handle verification prevents TOCTOU replacement with a symlink/junction/UNC path.
+    let Ok((verified_path, _)) = verify_open_file_handle(&file, Some(&canon_parent)) else {
+        return;
+    };
+    #[cfg(windows)]
+    if reject_reparse_points_in_path_components(&verified_path).is_err() {
+        return;
+    }
+    #[cfg(not(windows))]
+    let _ = verified_path;
+
+    let _ = writeln!(
+        file,
+        "[{}] [{}] {}",
+        entry.timestamp,
+        log_level_label(entry.level),
+        entry.message
+    );
+}
+
+fn push_and_persist_log(
+    logs: &Mutex<LogRingBuffer>,
+    log_file_mu: &Mutex<()>,
+    level: LogLevel,
+    message: String,
+) -> LogEntry {
+    let (entry, file_path) = {
+        let mut guard = logs.lock().unwrap();
+        let entry = guard.push(level, message);
+        let path = guard.file_path.clone();
+        (entry, path)
+    };
+    // Perform disk I/O strictly outside `logs` mutex so UI reads & ring pushes never stall.
+    if let Some(path) = file_path {
+        let _io_guard = log_file_mu.lock().unwrap();
+        append_redacted_vpn_log_line(&path, &entry);
+    }
+    entry
 }
 
 impl LogRingBuffer {
@@ -352,7 +455,12 @@ impl LogRingBuffer {
             next_seq: 1,
             entries: VecDeque::with_capacity(capacity.min(256)),
             capacity,
+            file_path: None,
         }
+    }
+
+    fn set_file_path(&mut self, path: PathBuf) {
+        self.file_path = Some(path);
     }
 
     fn push(&mut self, level: LogLevel, message: String) -> LogEntry {
@@ -472,6 +580,7 @@ pub struct VpnController {
     lifecycle_mu: Mutex<()>,
     state: Arc<Mutex<SharedState>>,
     logs: Arc<Mutex<LogRingBuffer>>,
+    log_file_mu: Arc<Mutex<()>>,
     session: Mutex<Option<ActiveSession>>,
     shutting_down: AtomicBool,
     launcher: Arc<dyn ProcessLauncher>,
@@ -534,6 +643,7 @@ impl VpnController {
                 clash_client: None,
             })),
             logs: Arc::new(Mutex::new(LogRingBuffer::new(LOG_RING_CAPACITY))),
+            log_file_mu: Arc::new(Mutex::new(())),
             session: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
             launcher,
@@ -627,7 +737,7 @@ impl VpnController {
 
     /// Append a synthetic controller/application log line to the ring buffer.
     pub fn push_log(&self, level: LogLevel, message: impl Into<String>) {
-        self.logs.lock().unwrap().push(level, message.into());
+        push_and_persist_log(&self.logs, &self.log_file_mu, level, message.into());
     }
 
     /// Startup helper: recover a stale Windows system proxy backup if left behind by a crash.
@@ -745,6 +855,12 @@ impl VpnController {
             .clone()
             .unwrap_or_else(|| req.out_dir.join("proxy-backup.json"));
 
+        // Persist redacted runtime and sing-box logs to `out_dir/vpn.log` for post-mortem debugging.
+        self.logs
+            .lock()
+            .unwrap()
+            .set_file_path(req.out_dir.join(VPN_LOG_FILE));
+
         let safe_label = redact_public_text(&req.live_config.active_node_label);
 
         // Transition to Connecting
@@ -810,12 +926,20 @@ impl VpnController {
             let startup_stderr: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let raw_startup_stderr: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let stdout_thread = launched.stdout.map(|pipe| {
-                spawn_pipe_reader(pipe, Arc::clone(&self.logs), LogLevel::Info, None, None)
+                spawn_pipe_reader(
+                    pipe,
+                    Arc::clone(&self.logs),
+                    Arc::clone(&self.log_file_mu),
+                    LogLevel::Info,
+                    None,
+                    None,
+                )
             });
             let stderr_thread = launched.stderr.map(|pipe| {
                 spawn_pipe_reader(
                     pipe,
                     Arc::clone(&self.logs),
+                    Arc::clone(&self.log_file_mu),
                     LogLevel::Warn,
                     Some(Arc::clone(&startup_stderr)),
                     Some(Arc::clone(&raw_startup_stderr)),
@@ -998,6 +1122,7 @@ impl VpnController {
             Arc::clone(&process_arc),
             Arc::clone(&self.state),
             Arc::clone(&self.logs),
+            Arc::clone(&self.log_file_mu),
             clash_client,
             self.proxy_manager.clone(),
             req.system_proxy_enabled,
@@ -1235,6 +1360,7 @@ fn is_clash_api_port_conflict(stderr_lines: &[String], clash_port: u16) -> bool 
 fn spawn_pipe_reader(
     pipe: Box<dyn Read + Send>,
     logs: Arc<Mutex<LogRingBuffer>>,
+    log_file_mu: Arc<Mutex<()>>,
     default_level: LogLevel,
     capture_tail: Option<Arc<Mutex<Vec<String>>>>,
     raw_tail: Option<Arc<Mutex<Vec<String>>>>,
@@ -1266,7 +1392,7 @@ fn spawn_pipe_reader(
                         }
                         guard.push(redacted.clone());
                     }
-                    logs.lock().unwrap().push(level, redacted);
+                    push_and_persist_log(&logs, &log_file_mu, level, redacted);
                 }
                 Err(_) => break,
             }
@@ -1279,6 +1405,7 @@ fn spawn_stats_poller(
     process: Arc<Mutex<Box<dyn ManagedProcess>>>,
     state: Arc<Mutex<SharedState>>,
     logs: Arc<Mutex<LogRingBuffer>>,
+    log_file_mu: Arc<Mutex<()>>,
     clash_client: ClashApiClient,
     proxy_manager: SystemProxyManager,
     system_proxy_enabled: bool,
@@ -1304,7 +1431,7 @@ fn spawn_stats_poller(
                             let err_text = redact_public_text(&format!(
                                 "Failed restoring system proxy after unexpected sing-box exit: {proxy_err}"
                             ));
-                            logs.lock().unwrap().push(LogLevel::Error, err_text.clone());
+                            push_and_persist_log(&logs, &log_file_mu, LogLevel::Error, err_text.clone());
                             rollback_err_msg = Some(err_text);
                         }
                     }
@@ -1326,7 +1453,7 @@ fn spawn_stats_poller(
                         guard.connections.clear();
                         guard.clash_client = None;
                     }
-                    logs.lock().unwrap().push(LogLevel::Error, msg);
+                    push_and_persist_log(&logs, &log_file_mu, LogLevel::Error, msg);
                     exited_unexpectedly.store(true, Ordering::Release);
                 }
                 break;

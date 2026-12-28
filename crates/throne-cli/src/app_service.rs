@@ -3883,23 +3883,34 @@ impl AppService {
             ));
         }
 
-        let (was_connected, prev) = {
+        let (was_connected, prev, auto_disabled_system_proxy) = {
             let _commit_guard = self.vpn_op_commit_lock.lock().unwrap();
             if self.vpn_op_gen.load(Ordering::SeqCst) != expected_gen {
                 return Ok(self.full_state());
             }
             let connected = matches!(self.controller.snapshot().state, VpnState::Connected);
             let mut prev = false;
+            let mut disabled_proxy = false;
             self.update_settings_and_save(|s| {
                 prev = s.tun_enabled;
                 s.tun_enabled = enabled;
+                if enabled && !prev && s.system_proxy_enabled {
+                    s.system_proxy_enabled = false;
+                    disabled_proxy = true;
+                }
             })?;
-            (connected, prev)
+            (connected, prev, disabled_proxy)
         };
         self.controller.push_log(
             LogLevel::Info,
             format!("TUN mode {}.", if enabled { "enabled" } else { "disabled" }),
         );
+        if auto_disabled_system_proxy {
+            self.controller.push_log(
+                LogLevel::Info,
+                "System proxy disabled automatically while TUN mode is active to prevent duplicate routing (re-enable manually if needed).",
+            );
+        }
 
         if was_connected && prev != enabled {
             let lifecycle_guard = self.vpn_lifecycle_lock.lock().unwrap();

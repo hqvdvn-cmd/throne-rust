@@ -24,6 +24,8 @@ use crate::status_html::redact_public_text;
 use crate::subscriptions::CustomGroup;
 
 pub const DEFAULT_MIXED_PORT: u16 = 2080;
+pub const DEFAULT_TUN_MTU: u32 = 1420;
+pub const MAX_UNBENCHMARKED_URLTEST_NODES: usize = 20;
 const CLASH_SECRET_BYTES: usize = 32;
 const MIN_CLASH_SECRET_LEN: usize = 16;
 
@@ -569,6 +571,24 @@ fn select_from_benchmark(
     })
 }
 
+fn is_likely_ru_or_relay_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if name.contains("🇷🇺")
+        || lower.contains("russia")
+        || lower.contains("moscow")
+        || lower.contains("москва")
+        || lower.contains("питер")
+        || lower.contains("спб")
+        || lower.contains("bridge")
+        || lower.contains("relay")
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| matches!(tok, "ru" | "rus" | "рф"))
+}
+
 fn select_from_candidates_only(
     profile: &LiveProfile,
     candidates: &[NodeCandidate],
@@ -576,28 +596,36 @@ fn select_from_candidates_only(
     let mut ordered: Vec<&NodeCandidate> = candidates.iter().collect();
     match profile {
         LiveProfile::Gaming => {
-            // Prefer UDP-native (Hysteria2, TUIC) first, then TCP/TLS protocols.
-            ordered.sort_by_key(|c| match c.protocol {
-                ProxyProtocol::Hysteria2 => 0u8,
-                ProxyProtocol::Tuic => 1u8,
-                ProxyProtocol::Vless => 2u8,
-                ProxyProtocol::Trojan => 3u8,
-                ProxyProtocol::Vmess => 4u8,
-                ProxyProtocol::Shadowsocks => 5u8,
+            // Prefer UDP-native (Hysteria2, TUIC) and non-RU/relay nodes first, then TCP/TLS protocols.
+            ordered.sort_by_key(|c| {
+                let proto_rank = match c.protocol {
+                    ProxyProtocol::Hysteria2 => 0u8,
+                    ProxyProtocol::Tuic => 1u8,
+                    ProxyProtocol::Vless => 2u8,
+                    ProxyProtocol::Trojan => 3u8,
+                    ProxyProtocol::Vmess => 4u8,
+                    ProxyProtocol::Shadowsocks => 5u8,
+                };
+                (proto_rank, u8::from(is_likely_ru_or_relay_name(&c.name)))
             });
         }
         LiveProfile::Work => {
-            // Prefer VLESS/Trojan (TCP/Reality stability) first, then VMess/SS, then UDP protocols.
-            ordered.sort_by_key(|c| match c.protocol {
-                ProxyProtocol::Vless => 0u8,
-                ProxyProtocol::Trojan => 1u8,
-                ProxyProtocol::Vmess => 2u8,
-                ProxyProtocol::Shadowsocks => 3u8,
-                ProxyProtocol::Hysteria2 => 4u8,
-                ProxyProtocol::Tuic => 5u8,
+            // Prefer VLESS/Trojan (TCP/Reality stability) and non-RU/relay nodes first, then VMess/SS, then UDP protocols.
+            ordered.sort_by_key(|c| {
+                let proto_rank = match c.protocol {
+                    ProxyProtocol::Vless => 0u8,
+                    ProxyProtocol::Trojan => 1u8,
+                    ProxyProtocol::Vmess => 2u8,
+                    ProxyProtocol::Shadowsocks => 3u8,
+                    ProxyProtocol::Hysteria2 => 4u8,
+                    ProxyProtocol::Tuic => 5u8,
+                };
+                (proto_rank, u8::from(is_likely_ru_or_relay_name(&c.name)))
             });
         }
-        LiveProfile::AutoSelector => {}
+        LiveProfile::AutoSelector => {
+            ordered.sort_by_key(|c| u8::from(is_likely_ru_or_relay_name(&c.name)));
+        }
         LiveProfile::SingleNode { .. } | LiveProfile::Group { .. } => unreachable!(),
     }
 
@@ -634,14 +662,17 @@ fn select_from_candidates_only(
         ));
     }
 
-    let proxy_auto_tags = match profile {
+    let mut proxy_auto_tags = match profile {
         LiveProfile::Work if !vless_tags.is_empty() => vless_tags,
         _ => all_node_tags.clone(),
     };
-    let discord_auto_tags = match profile {
+    proxy_auto_tags.truncate(MAX_UNBENCHMARKED_URLTEST_NODES);
+
+    let mut discord_auto_tags = match profile {
         LiveProfile::Gaming if !hy2_tags.is_empty() => hy2_tags,
         _ => proxy_auto_tags.clone(),
     };
+    discord_auto_tags.truncate(MAX_UNBENCHMARKED_URLTEST_NODES);
 
     let active_node_label = match profile {
         LiveProfile::Gaming => format!("Gaming Auto ({} nodes)", proxy_auto_tags.len()),
@@ -845,9 +876,9 @@ pub fn resolve_layer_outbounds(
                     "tag": grp_tag,
                     "outbounds": member_tags,
                     "url": "https://www.gstatic.com/generate_204",
-                    "interval": "3m",
-                    "tolerance": 30,
-                    "interrupt_exist_connections": true,
+                    "interval": "5m",
+                    "tolerance": 100,
+                    "interrupt_exist_connections": false,
                 }));
                 group_id_to_tag.insert(gid.to_string(), grp_tag.clone());
                 tag_to_group_id.insert(grp_tag.clone(), gid.to_string());
@@ -1549,7 +1580,7 @@ pub fn build_routing_v2_sections_with_layer_targets(
 ///
 /// Guarantees:
 /// - `mixed` inbound always bound strictly to `127.0.0.1:<mixed_port>`.
-/// - Optional `tun` inbound (`throne-sdr-tun`, `172.19.0.1/30`, MTU 9000, `auto_route`, `strict_route`, `stack: "mixed"`).
+/// - Optional `tun` inbound (`throne-sdr-tun`, `172.19.0.1/30`, MTU 1420, `auto_route`, `strict_route: false`, `stack: "mixed"`).
 /// - `experimental.clash_api` bound strictly to `127.0.0.1:<clash_api_port>` with a cryptographically strong secret.
 /// - Valve SDR bypass via `valve-sdr.srs` (if present) or inline `ip_cidr` from `valve-sdr-cidrs.json` / `valve-sdr.json` / `valve-sdr-cidrs.txt`.
 pub fn build_live_sing_box_config(
@@ -1678,9 +1709,9 @@ pub fn build_live_sing_box_config(
         tun_obj.insert("tag".to_string(), json!("tun-in"));
         tun_obj.insert("interface_name".to_string(), json!("throne-sdr-tun"));
         tun_obj.insert("address".to_string(), json!(["172.19.0.1/30"]));
-        tun_obj.insert("mtu".to_string(), json!(9000));
+        tun_obj.insert("mtu".to_string(), json!(DEFAULT_TUN_MTU));
         tun_obj.insert("auto_route".to_string(), json!(true));
-        tun_obj.insert("strict_route".to_string(), json!(true));
+        tun_obj.insert("strict_route".to_string(), json!(false));
         tun_obj.insert("stack".to_string(), json!("mixed"));
         if !routing_sections.tun_route_exclude_address.is_empty() {
             tun_obj.insert(
@@ -1747,18 +1778,18 @@ pub fn build_live_sing_box_config(
             "tag": "proxy-auto",
             "outbounds": selected.proxy_auto_tags,
             "url": "https://www.gstatic.com/generate_204",
-            "interval": "3m",
-            "tolerance": 30,
-            "interrupt_exist_connections": true,
+            "interval": "5m",
+            "tolerance": 100,
+            "interrupt_exist_connections": false,
         }));
         outbounds.push(json!({
             "type": "urltest",
             "tag": "discord-auto",
             "outbounds": selected.discord_auto_tags,
             "url": "https://www.gstatic.com/generate_204",
-            "interval": "3m",
-            "tolerance": 25,
-            "interrupt_exist_connections": true,
+            "interval": "5m",
+            "tolerance": 80,
+            "interrupt_exist_connections": false,
         }));
     }
 

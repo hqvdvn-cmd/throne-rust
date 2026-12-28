@@ -6072,3 +6072,38 @@ fn process_picker_aggregation_validation_and_ipc_contract() {
         assert_eq!(pick_bad.reply.code.as_deref(), Some("INVALID_ARGUMENT"));
     }
 }
+
+#[test]
+fn set_tun_enabled_auto_disables_system_proxy_to_avoid_dual_routing_conflict() {
+    let tmp = TempDir::new("set-tun-auto-disables-proxy");
+    write_dummy_sing_box(tmp.path());
+    let (service, _launcher, registry) = make_service(tmp.path(), true);
+    service.import_nodes_text(SAMPLE_HY2_URI, true).unwrap();
+
+    // Default starts with system_proxy_enabled = true and tun_enabled = false.
+    let before = service.full_state();
+    assert!(!before.settings.tun_enabled);
+    assert!(before.settings.system_proxy_enabled);
+
+    service.connect(None, None).unwrap();
+    assert_eq!(registry.snapshot().proxy_enable, Some(1));
+
+    // Enabling TUN automatically turns off system proxy (matching default Throne behavior)
+    // and cleans up the Windows system proxy setting.
+    let tun_on = service.set_tun(true).unwrap();
+    assert!(tun_on.settings.tun_enabled);
+    assert!(tun_on.vpn.tun_enabled);
+    assert!(!tun_on.settings.system_proxy_enabled);
+    assert!(!tun_on.vpn.system_proxy_enabled);
+    assert_eq!(registry.snapshot().proxy_enable, Some(0));
+
+    // Explicit opt-in via set_system_proxy(true) remains allowed if user insists.
+    let both_on = service.set_system_proxy(true).unwrap();
+    assert!(both_on.settings.tun_enabled);
+    assert!(both_on.settings.system_proxy_enabled);
+    assert!(both_on.vpn.system_proxy_enabled);
+    assert_eq!(registry.snapshot().proxy_enable, Some(1));
+
+    service.disconnect().unwrap();
+    assert_eq!(registry.snapshot().proxy_enable, Some(0));
+}
